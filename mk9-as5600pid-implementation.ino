@@ -10,8 +10,6 @@
 #include <WiFi.h>
 #include <Wire.h>
 
-// --- AS5600 & TCA9548A ---
-// All four AS5600s share address 0x36. TCA9548A at 0x70 switches between them.
 #define AS5600_ADDRESS 0x36
 #define AS5600_RAW_ANGLE_H 0x0C
 #define AS5600_RAW_ANGLE_L 0x0D

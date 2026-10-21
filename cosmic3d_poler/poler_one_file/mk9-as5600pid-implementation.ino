@@ -36,8 +36,14 @@ const float R_AS5600_COUNTS_PER_MOTOR_REV = 4096.0f;
 const float RADIAL_MIN_MM = 0.0f;
 const float RADIAL_MAX_RADIUS_MM = 200.0f;
 
-const int SERVO_MIN_ANGLE_DEG = 0;
-const int SERVO_MAX_ANGLE_DEG = 180;
+const int SERVO_ZERO_DEG        = 90;  // Machine zero: servo at 90° = arm at bed center (r=0)
+const int SERVO_MIN_ANGLE_DEG   = 0;   // Physical servo lower hard limit
+const int SERVO_MAX_ANGLE_DEG   = 180; // Physical servo upper hard limit
+const int SERVO_ARM_MAX_SWING_DEG = 60; // Max arm swing each side: 90°±60° = [30°, 150°]
+// Signed swing range:
+//   r < 0  (backward swing) → servo 30°  (90° - 60°)
+//   r = 0  (bed center)     → servo 90°  (zero / home)
+//   r > 0  (forward swing)  → servo 150° (90° + 60°)
 
 const float Z_COUNTS_PER_MM = 100.0f;
 const float INTERPOLATION_SEGMENT_MM = 2.0f;
@@ -56,7 +62,7 @@ const float MANUAL_JOG_MM = 10.0f;
 #define Z_LIMIT_PIN 43           // Vertical Z limit switch
 
 Servo servoTheta;
-int currentServoAngle = SERVO_MIN_ANGLE_DEG;
+int currentServoAngle = SERVO_ZERO_DEG; // Home position: 90° = arm at bed center
 
 // --- SD Card ---
 #define REASSIGN_PINS
@@ -200,7 +206,7 @@ float manualMoveDeltaX = 0.0f;
 float manualMoveDeltaY = 0.0f;
 float manualMoveDeltaZ = 0.0f;
 long manualTarget[4] = {0, 0, 0, 0};
-int manualServoTarget = SERVO_MIN_ANGLE_DEG;
+int manualServoTarget = SERVO_ZERO_DEG; // Default manual target = machine zero (90°)
 SystemState pausedPrintState = STATE_IDLE;
 
 // --- Cartesian Segmenter Struct ---
@@ -237,12 +243,21 @@ long bedAngleToMotorCounts(float bedAngleDeg) {
   return (long)lround(motorRevs * (double)R_AS5600_COUNTS_PER_MOTOR_REV);
 }
 
+// radialMm accepts SIGNED values:
+//   +radialMm → forward swing  (servo 90° → 150°)
+//   -radialMm → backward swing (servo 90° →  30°)
+// Useful when bed rotation can be avoided by swinging the arm the other way.
 int radialMmToServoAngle(float radialMm) {
-  radialMm = constrain(radialMm, RADIAL_MIN_MM, RADIAL_MAX_RADIUS_MM);
-  float scale = (float)(SERVO_MAX_ANGLE_DEG - SERVO_MIN_ANGLE_DEG) /
-                (RADIAL_MAX_RADIUS_MM - RADIAL_MIN_MM);
-  int angle =
-      SERVO_MIN_ANGLE_DEG + (int)lroundf((radialMm - RADIAL_MIN_MM) * scale);
+  // Clamp to physical reach: -200mm to +200mm
+  radialMm = constrain(radialMm, -RADIAL_MAX_RADIUS_MM, RADIAL_MAX_RADIUS_MM);
+  // Exact kinematic formula: alpha = 2*asin(|r| / (2*R)), signed by direction
+  float absR = fabs(radialMm);
+  float armSwingDeg = (absR > 0.001f)
+    ? degrees(2.0f * asin(absR / (2.0f * RADIAL_MAX_RADIUS_MM)))
+    : 0.0f;
+  // Apply sign: negative radial = backward swing = subtract from zero
+  if (radialMm < 0.0f) armSwingDeg = -armSwingDeg;
+  int angle = SERVO_ZERO_DEG + (int)lroundf(armSwingDeg);
   return constrain(angle, SERVO_MIN_ANGLE_DEG, SERVO_MAX_ANGLE_DEG);
 }
 
