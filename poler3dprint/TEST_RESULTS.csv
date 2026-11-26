@@ -1,0 +1,23 @@
+Test_ID,Description,X_mm,Y_mm,Z_mm,Py_R_counts,Ard_R_counts,Diff_R_counts,Py_Theta_deg,Ard_Theta_deg,Diff_Theta_deg,Py_Z_counts,Ard_Z_counts,Diff_Z_counts,Status
+1,Machine Origin (Bed Center),0.00,0.00,0.00,0,0,0,90,90,0,0,0,0,PASS
+2,Bed Center (Z standoff),0.00,0.00,10.00,0,0,0,90,90,0,680,680,0,PASS
+3,Positive X Move (+50mm),50.00,0.00,10.00,23336,23336,0,104,104,0,680,680,0,PASS
+4,Negative X Move (-50mm),-50.00,0.00,10.00,66560,66560,0,104,104,0,680,680,0,PASS
+5,Positive Y Move (+50mm),0.00,50.00,10.00,44948,44948,0,104,104,0,680,680,0,PASS
+6,Negative Y Move (-50mm),0.00,-50.00,10.00,1724,1724,0,104,104,0,680,680,0,PASS
+7,"Four Cardinal (East: +100, 0)",100.00,0.00,5.00,25088,25088,0,119,119,0,340,340,0,PASS
+8,"Four Cardinal (North: 0, +100)",0.00,100.00,5.00,46700,46700,0,119,119,0,340,340,0,PASS
+9,"Four Cardinal (West: -100, 0)",-100.00,0.00,5.00,68312,68312,0,119,119,0,340,340,0,PASS
+10,"Four Cardinal (South: 0, -100)",0.00,-100.00,5.00,89924,89924,0,119,119,0,340,340,0,PASS
+11,"Diagonal Move (+70.7, +70.7)",70.71,70.71,5.00,122341,122341,0,119,119,0,340,340,0,PASS
+12,"Circular Arc Step 1 (r=50, 45 deg)",35.36,35.36,2.00,120589,120589,0,104,104,0,136,136,0,PASS
+13,"Circular Arc Step 2 (r=50, 90 deg)",0.00,50.00,2.00,131395,131395,0,104,104,0,136,136,0,PASS
+14,"Circular Arc Step 3 (r=50, 180 deg)",-50.00,0.00,2.00,153007,153007,0,104,104,0,136,136,0,PASS
+15,"Circular Arc Step 4 (r=50, 270 deg)",0.00,-50.00,2.00,174619,174619,0,104,104,0,136,136,0,PASS
+16,Zero-radius Move (At Center),0.00,0.00,0.00,174619,174619,0,90,90,0,0,0,0,PASS
+17,"Maximum Usable Radius (r=200mm, East)",200.00,0.00,15.00,201710,201710,0,150,150,0,1020,1020,0,PASS
+18,"Maximum Usable Radius (r=200mm, North)",0.00,200.00,15.00,223322,223322,0,150,150,0,1020,1020,0,PASS
+19,Multi-turn rotation 360° crossing (+X),50.00,1.00,10.00,196506,196506,0,104,104,0,680,680,0,PASS
+20,Multi-turn rotation crossing negative,50.00,-1.00,10.00,195956,195956,0,104,104,0,680,680,0,PASS
+21,Multiple full rotations sequence 1,-50.00,-50.00,10.00,164533,164533,0,110,110,0,680,680,0,PASS
+22,Multiple full rotations sequence 2,50.00,-50.00,10.00,186145,186145,0,110,110,0,680,680,0,PASS
