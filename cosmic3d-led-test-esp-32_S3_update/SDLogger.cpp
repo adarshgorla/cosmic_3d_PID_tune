@@ -39,7 +39,7 @@ static char currentGcodeCmd[LOGGER_GCODE_STR_LEN] = "NONE";
 // CSV Header matching specification (first 14 columns match example format,
 // followed by full diagnostics requested in Section 2)
 static const char CSV_HEADER[] =
-    "timestamp_ms,R_target,R_actual,R_error,R_encoder,R_pwm,Theta_target,Theta_servo,"
+    "timestamp_ms,R_target,R_actual,R_error,R_encoder,R_pwm,Theta_target,Theta_steps,"
     "Z_target,Z_actual,Z_error,Z_encoder,Z_pwm,state,R_raw_encoder,R_dir,Theta_actual,"
     "Z_dir,PID_R_P,PID_R_I,PID_R_D,PID_R_out,PID_Z_P,PID_Z_I,PID_Z_D,PID_Z_out,gcode_id,gcode_cmd\n";
 
@@ -176,7 +176,7 @@ bool sdLoggerStartSession() {
 
 void sdLoggerLogMotion(float rTargetDeg, float rActualDeg, long rErrorCounts,
                        int rRawEncoder, long rEncoderCounts, int rPwm, int rDir,
-                       float thetaTargetMm, int thetaServoDeg,
+                       float thetaTargetMm, int thetaSteps,
                        float zTargetMm, float zActualMm, float zErrorMm,
                        long zEncoderCounts, int zPwm, int zDir,
                        const char *stateStr) {
@@ -193,7 +193,7 @@ void sdLoggerLogMotion(float rTargetDeg, float rActualDeg, long rErrorCounts,
   rec.r_dir = (int8_t)rDir;
 
   rec.theta_target = thetaTargetMm;
-  rec.theta_servo = (int16_t)thetaServoDeg;
+  rec.theta_steps = (int16_t)thetaSteps;
 
   rec.z_target = zTargetMm;
   rec.z_actual = zActualMm;
@@ -354,7 +354,7 @@ void sdLoggerProcess() {
         "%lu,%.2f,%.2f,%.2f,%ld,%d,%.2f,%d,%.2f,%.2f,%.2f,%ld,%d,%s,%d,%d,,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%s\n",
         (unsigned long)rec.timestamp_ms,
         rec.r_target, rec.r_actual, rec.r_error, (long)rec.r_encoder, (int)rec.r_pwm,
-        rec.theta_target, (int)rec.theta_servo,
+        rec.theta_target, (int)rec.theta_steps,
         rec.z_target, rec.z_actual, rec.z_error, (long)rec.z_encoder, (int)rec.z_pwm,
         rec.state,
         (int)rec.r_raw_encoder, (int)rec.r_dir, (int)rec.z_dir,

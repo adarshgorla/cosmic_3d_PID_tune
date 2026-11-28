@@ -24,7 +24,7 @@ struct MotionLogRecord {
   int16_t r_pwm;
   int8_t r_dir;
   float theta_target;
-  int16_t theta_servo;
+  int16_t theta_steps; // Theta stepper position (steps)
   float z_target;
   float z_actual;
   float z_error;
@@ -57,7 +57,7 @@ bool sdLoggerStartSession();
 // High-speed non-blocking motion telemetry logger (called from PID/motion loop)
 void sdLoggerLogMotion(float rTargetDeg, float rActualDeg, long rErrorCounts,
                        int rRawEncoder, long rEncoderCounts, int rPwm, int rDir,
-                       float thetaTargetMm, int thetaServoDeg,
+                       float thetaTargetMm, int thetaSteps,
                        float zTargetMm, float zActualMm, float zErrorMm,
                        long zEncoderCounts, int zPwm, int zDir,
                        const char *stateStr);

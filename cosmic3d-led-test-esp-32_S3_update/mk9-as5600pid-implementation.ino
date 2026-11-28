@@ -8,10 +8,11 @@
 #include "SPI.h"
 #include "SDLogger.h"
 #include "MotionMath.h"
+#include "ThetaStepper.h"
 #include <Arduino.h>
 #include <ArduinoMqttClient.h>
-#include <ESP32Servo.h>
 #include <MD5Builder.h>
+#include <esp_timer.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <Wire.h>
@@ -41,14 +42,106 @@ const float R_AS5600_COUNTS_PER_MOTOR_REV = 4096.0f;
 const float RADIAL_MIN_MM = 0.0f;
 const float RADIAL_MAX_RADIUS_MM = 200.0f;
 
-const int SERVO_ZERO_DEG        = 80;  // Machine zero: servo at 90° = arm at bed center (r=0)
-const int SERVO_MIN_ANGLE_DEG   = 0;   // Physical servo lower hard limit
-const int SERVO_MAX_ANGLE_DEG   = 180; // Physical servo upper hard limit
-const int SERVO_ARM_MAX_SWING_DEG = 60; // Max arm swing each side: 90°±60° = [30°, 150°]
-// Signed swing range:
-//   r < 0  (backward swing) → servo 30°  (90° - 60°)
-//   r = 0  (bed center)     → servo 90°  (zero / home)
-//   r > 0  (forward swing)  → servo 150° (90° + 60°)
+// =============================================================================
+// THETA AXIS (swing arm): 28BYJ-48 5 V stepper + ULN2003A, half-step mode.
+// ALL Theta calibration lives in this block.
+// =============================================================================
+// ULN2003A inputs. Chosen from GPIOs not used anywhere else in this firmware
+// (motors 3-7,14-16, I2C 8/9, SD 10-13, thermistors 1/2, heaters 21/47,
+// Z limit 38, RGB 48, BOOT 0) and avoiding USB (19/20), flash/PSRAM
+// (26-32, and 33-37 on octal-PSRAM parts), strapping (0/3/45/46) and UART0
+// (43/44). 40 was the servo signal pin. Checked against the ESP32-S3
+// datasheet v2.2 (Table 2-1 pin settings, Table 2-2 power-up glitches,
+// Table 3-5 JTAG source):
+//  * 17, 18, 40, 41: no pull resistor at or after reset, so the ULN2003A
+//    inputs (2.7k series + internal shunts) sit OFF until thetaInit().
+//  * NOT 39: its after-reset weak pull-up (45k typ, enabled while
+//    EFUSE_DIS_PAD_JTAG = 0, the factory default) feeds ~40-50 uA into the
+//    ULN2003A input during boot, at its 50 uA guaranteed-off limit.
+//  * 40/41 are pad-JTAG pins (MTDO/MTDI). With factory eFuses JTAG is routed
+//    to USB Serial/JTAG and GPIO3 is ignored, so they are plain GPIOs. If
+//    EFUSE_DIS_USB_JTAG or EFUSE_STRAP_JTAG_SEL is ever burnt, re-check.
+//  * 17 has a 60 us LOW glitch at power-up (= coil off, harmless); 18 also a
+//    60 us HIGH glitch (far too short to move the rotor; Theta boots
+//    unreferenced anyway).
+//  * 17/18 default to 10 mA drive (others 20 mA); a ULN2003A input needs
+//    ~1 mA, and VOH >= 0.8*VDD (2.64 V) exceeds the ~2.4 V the ULN2003A needs
+//    for 200 mA (the 28BYJ-48 5 V coil draws ~100 mA).
+#define THETA_IN1_PIN 17
+#define THETA_IN2_PIN 18
+#define THETA_IN3_PIN 41
+#define THETA_IN4_PIN 40
+
+// Half-steps per revolution of the 28BYJ-48 gearbox OUTPUT shaft: 64
+// half-steps per rotor turn x the real gearbox ratio
+// (32/9)(22/11)(26/9)(31/10) = 63.684 -> 4075.77, NOT the nominal 64*64=4096.
+// Individual motors differ; correct with THETA_CALIBRATION_FACTOR.
+const float THETA_MOTOR_STEPS_PER_OUTPUT_REV = 4075.7728f;
+// External stage, DEFINED AS: 28BYJ-48 gearbox-output revolutions per ONE
+// revolution of the Theta arm. 2.0 = 2:1 REDUCTION (motor output turns twice
+// per arm turn). NOT verified on the machine: if "THETA JOG 10" moves the arm
+// 20 deg the stage is a 1:2 step-up and this must be 0.5.
+const float THETA_EXTERNAL_GEAR_RATIO = 2.0f;
+// Measured correction = commanded arm angle / measured arm angle over a long
+// move (e.g. jog +50 deg, measure). 1.0 = uncalibrated.
+const float THETA_CALIBRATION_FACTOR = 1.0f;
+const float THETA_STEPS_PER_OUTPUT_REV = THETA_MOTOR_STEPS_PER_OUTPUT_REV *
+                                         THETA_EXTERNAL_GEAR_RATIO *
+                                         THETA_CALIBRATION_FACTOR; // ~8151.5
+const float THETA_STEPS_PER_DEG = THETA_STEPS_PER_OUTPUT_REV / 360.0f; // ~22.64
+// +1 / -1: which way the coil sequence turns for a POSITIVE arm angle (a
+// single external gear pair reverses direction). Positive arm angle = the
+// swing that moves the pen out to positive radius.
+const int THETA_DIR_SIGN = 1;
+
+// Speed / acceleration in half-steps of the motor. The 28BYJ-48 is rated
+// >= 500 Hz start/stop and >= 900 Hz running at 5 V; these stay well inside.
+const float THETA_MAX_SPEED = 600.0f;     // steps/s (~26.5 arm deg/s)
+const float THETA_ACCELERATION = 1500.0f; // steps/s^2
+const float THETA_START_SPEED = 200.0f;   // steps/s, may start/stop unramped
+// The line planner keeps the arm below this fraction of THETA_MAX_SPEED, so
+// the step generator's own limit is only a backstop (engagement is logged).
+const float THETA_TRACK_SPEED_FRACTION = 0.8f;
+
+// Swing-arm geometry: arm length L (pivot -> pen) with the pivot L from the
+// bed centre, so the pen crosses the centre at arm angle 0.
+// r = 2L sin(alpha/2); the old firmware used 2*RADIAL_MAX_RADIUS_MM, i.e.
+// L = 200 mm. Measure the real arm and update.
+const float SWING_ARM_LENGTH_MM = 200.0f;
+// Sideways-displacement correction sign k in  bed = theta - k*alpha/2.
+// +1 / -1 depends on how the arm swing is mounted relative to positive bed
+// rotation: verify with the radial-line test (see report). 0 = old model.
+const float SWING_ARM_BED_COMP_SIGN = 1.0f;
+// Soft travel limits of the arm (deg from the centre position). +/-60 deg is
+// the old servo's usable 20..140 deg window around its 80 deg zero, and
+// reaches r = 2*200*sin(30 deg) = 200 mm = RADIAL_MAX_RADIUS_MM.
+const float THETA_ARM_MIN_DEG = -60.0f;
+const float THETA_ARM_MAX_DEG = 60.0f;
+// Largest single relative jog accepted while the arm is NOT referenced (no
+// soft limits are known then, so every move is small and operator-watched).
+const float THETA_UNREF_JOG_MAX_DEG = 10.0f;
+
+const uint32_t THETA_TIMER_PERIOD_US = 200;     // step scheduler tick
+const uint32_t THETA_TRACK_HORIZON_US = 20000;  // max feed-forward extrapolation
+const float THETA_TRACK_LOOKAHEAD_S = 0.010f;   // feed-forward velocity window
+const unsigned long THETA_MOVE_TIMEOUT_MS = 15000;
+const unsigned long THETA_STATUS_INTERVAL_MS = 250;
+
+// --- Coordinated-motion synchronisation (STATE_MOTION_TRACK) ---
+// The trajectory clock is slowed when an axis falls behind its moving target,
+// so Theta (open-loop, fast) can never run ahead of a lagging R (closed loop)
+// and vice versa. Below SOFT the clock runs at full speed, at HARD it stops.
+const bool TRACK_SYNC_ENABLE = true;
+const long R_SYNC_SOFT_ERR_COUNTS = 15;
+const long R_SYNC_HARD_ERR_COUNTS = 60;
+const long THETA_SYNC_SOFT_ERR_STEPS = 4;
+const long THETA_SYNC_HARD_ERR_STEPS = 20;
+// A line may take this many times its planned duration (+ MOTION_TIMEOUT_MS)
+// before it is aborted as stalled.
+const float TRACK_MAX_TIME_STRETCH = 4.0f;
+
+// --- Z homing safety ---
+const unsigned long Z_HOMING_TIMEOUT_MS = 30000; // limit switch must trip in this
 
 const float Z_COUNTS_PER_MM = 68.0f;
 
@@ -71,12 +164,9 @@ const int MOTOR_MAX_PWM[4] = {R_MAX_PWM, Z_MAX_PWM, 0, E_MAX_PWM};
 const float MOTOR_ACCEL_PWM_PER_S[4] = {
     250.0f, // Motor 0 (R Bed): smooth ramp ~0.45s to max speed (was infinite step)
     250.0f, // Motor 1 (Z Axis): smooth ramp ~0.45s to max speed (was infinite step)
-    0.0f,   // Motor 2 (Theta MG945 Servo): controlled via THETA_MAX_SPEED_DEG_PER_S
+    0.0f,   // Motor 2 (Theta stepper): see THETA_ACCELERATION
     300.0f  // Motor 3 (Extruder E): gentle acceleration (was infinite step)
 };
-
-// Theta MG945 Servo speed limiter (degrees per second)
-const float THETA_MAX_SPEED_DEG_PER_S = 45.0f; // Controlled smooth swing (was instantaneous jump ~300°/s)
 
 // Dwell after a line has settled (corner pause). There is no longer any
 // dwell INSIDE a line: lines are executed as one continuous trajectory.
@@ -85,7 +175,7 @@ const unsigned long INTER_LINE_DWELL_MS    = 50;
 // --- Coordinated R-Theta motion planner (STATE_MOTION_TRACK) ---
 // Each print line is one trajectory: every control tick computes the
 // Cartesian point for the current time, converts it with polar IK, and
-// updates the R PID setpoint and the Theta servo from that same point.
+// updates the R PID setpoint and the Theta stepper from that same point.
 const float PLOT_FEED_MM_PER_S = 20.0f;     // nominal pen speed along a line
 const float PLOT_ACCEL_MM_PER_S2 = 100.0f;   // path accel/decel (trapezoid)
 const float PLOT_MIN_FEED_MM_PER_S = 0.5f;  // floor when joint limits bind
@@ -93,9 +183,9 @@ const float PLOT_MIN_FEED_MM_PER_S = 0.5f;  // floor when joint limits bind
 // well below what PWM 140 should reach. Calibrate from the per-line "pkErrR"
 // in the [LINE] log (large following error => lower it; ~5 counts => raise).
 const float R_TRACK_MAX_COUNTS_PER_S = 500.0f;
-// Planner limit for the servo; kept below THETA_MAX_SPEED_DEG_PER_S so the
-// slew limiter is only a safety backstop (its engagement is counted/logged).
-const float THETA_TRACK_MAX_DEG_PER_S = 36.0f;
+// Planner limit for the Theta arm (deg/s), derived from the stepper limits.
+const float THETA_TRACK_MAX_DEG_PER_S =
+    THETA_TRACK_SPEED_FRACTION * THETA_MAX_SPEED / THETA_STEPS_PER_DEG;
 const float Z_TRACK_MAX_MM_PER_S = 5.0f;
 // Within this radius of the bed centre the bed angle is held (rotation there
 // barely moves the pen). A line starting inside it first pre-rotates the bed
@@ -105,10 +195,6 @@ const float TRACK_SCAN_STEP_MM = 0.25f;   // joint-rate scan resolution
 const int TRACK_SCAN_MAX_SAMPLES = 800;
 // Safety: abort if R falls this far behind its moving setpoint (1 motor rev).
 const long R_FOLLOW_ERROR_ABORT_COUNTS = 4096;
-const float THETA_SETTLE_TOL_DEG = 0.05f;
-// Servo pulse range passed to attach(); also used for writeMicroseconds().
-const int SERVO_PULSE_MIN_US = 500;
-const int SERVO_PULSE_MAX_US = 2400;
 
 // --- Motion safety & timing (ported from the working JEST_PID_2M sketch) ---
 // Abort a move whose axes stay out of tolerance this long (reference: 15 s).
@@ -127,12 +213,9 @@ const float BED_ANGLE_HOLD_RADIUS_MM = 0.01f;
 const float MANUAL_JOG_MM = 10.0f;
 
 // --- Pin Allocations ---
-#define THETA_SERVO_PIN 40
+// (Theta stepper pins: THETA_IN1_PIN..THETA_IN4_PIN above.)
+// There is NO Theta home/limit switch: Theta boots unreferenced.
 #define Z_LIMIT_PIN 38 // Vertical Z limit switch
-
-Servo servoTheta;
-int currentServoAngle = SERVO_MIN_ANGLE_DEG;
-static float currentServoAngleFloat = (float)SERVO_MIN_ANGLE_DEG;
 
 /*
  * Micro SD Card SPI Pinout (ESP32-S3):
@@ -224,7 +307,7 @@ String expectedChecksum = "";
 // --- Motor Pins ---
 // Motor 0: R (Bed Rotation) DC Motor
 // Motor 1: Z (Vertical Height) DC Motor
-// Motor 2: Reserved for MG945 PWM Servo (no DC H-Bridge driver)
+// Motor 2: Theta swing arm = 28BYJ-48 stepper via ULN2003A (no DC driver)
 // Motor 3: E (Extruder) DC/Stepper Driver
 #define motorPinA1 16 // R Motor Pin 1
 #define motorPinA2 15 // R Motor Pin 2
@@ -236,7 +319,7 @@ String expectedChecksum = "";
 #define motorPind2 3  // Auxiliary Pin 2
 
 // --- Encoder & Motion State ---
-// Index 0: R (Bed), Index 1: Z (Height), Index 2: Theta (Servo), Index 3: E
+// Index 0: R (Bed), Index 1: Z (Height), Index 2: Theta (stepper), Index 3: E
 // (Extruder)
 volatile long encoderCount[4] = {0, 0, 0, 0};
 volatile int rotation[4] = {0, 0, 0, 0};
@@ -250,7 +333,7 @@ static float currentAppliedPwm[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 // --- PID Tuning Parameters ---
 // Motor 0 (R Bed): Closed-loop DC PID
 // Motor 1 (Z Axis): Closed-loop DC PID
-// Motor 2 (Theta Servo): Direct PWM control (no PID)
+// Motor 2 (Theta stepper): open-loop step generator (no PID)
 // Motor 3 (Extruder E): Closed-loop DC/Stepper PID
 float Kp[4] = {4.0f, 2.0f, 0.0f, 0.25f};
 float Ki[4] = {0.18f, 0.05f, 0.05f, 0.0f};
@@ -287,7 +370,7 @@ int myconut = 0;
 // Axis 0 (R, pins 16/15) -> Channel 1   (same motor/encoder as JEST_PID_2M
 //                                         motor B and BEDMANUALJOG BED_MOTOR)
 // Axis 1 (Z, pins 14/7)  -> Channel 0
-// Axis 2 (Theta servo)   -> Channel 2 (unused, no encoder)
+// Axis 2 (Theta stepper) -> Channel 2 (unused, no encoder)
 // Axis 3 (E, pins 5/6)   -> Channel 3
 const uint8_t motorToChannel[4] = {1, 0, 2, 3};
 bool as5600Ready = false;
@@ -299,6 +382,7 @@ enum SystemState {
   STATE_HOMING_SEEK,
   STATE_HOMING_ZERO,
   STATE_HOMING_STANDOFF,
+  STATE_HOMING_THETA, // referenced arm returns to its zero (pen lifted)
   STATE_MOTION_OPEN,
   STATE_MOTION_READ_LINE,
   STATE_MOTION_PID,
@@ -310,9 +394,11 @@ enum SystemState {
 };
 
 volatile SystemState sysState = STATE_IDLE;
-bool r_home = false, z_home = false, theta_home = false;
-long setpointHome[4] = {0, -680, 0,
-                        0}; // Index 1: Z Standoff (-680 counts = 10 mm UP)
+bool r_home = false, z_home = false;
+unsigned long homingStartMs = 0; // Z homing timeout reference
+// Index 1: Z standoff, set at homing to zMmToEncoderCounts(10 mm) = +680.
+// Index 2: Theta arm zero (steps).
+long setpointHome[4] = {0, 680, 0, 0};
 unsigned long dwellStart = 0;
 
 bool manualMovePending = false;
@@ -320,7 +406,7 @@ float manualMoveDeltaX = 0.0f;
 float manualMoveDeltaY = 0.0f;
 float manualMoveDeltaZ = 0.0f;
 long manualTarget[4] = {0, 0, 0, 0};
-int manualServoTarget = SERVO_MIN_ANGLE_DEG;
+long manualThetaTarget = 0; // Theta stepper target (steps) for manual XYZ
 SystemState pausedPrintState = STATE_IDLE;
 
 // --- Cartesian Segmenter Struct ---
@@ -338,10 +424,17 @@ struct TrackedLine {
   LineRates rates;       // worst-case joint rates found by the scan
   float vPlanned;        // path speed after joint limits, mm/s
   TrackPhase phase;
-  unsigned long startUs; // t = 0 of s(t)
-  float servoEndDeg;     // exact servo target at the line end
+  unsigned long startMs; // wall-clock start (stall timeout)
+  unsigned long lastUs;  // previous tick, for the trajectory clock
+  float tTraj;           // trajectory time (s); slowed by the sync logic
+  long thetaEndSteps;    // exact Theta step target at the line end
+  float armEndDeg;       // arm angle at the line end
   long peakErrR, peakErrZ;
-  uint32_t ticks, servoClampTicks;
+  long peakLagTheta;     // worst |Theta target - Theta position|, steps
+  uint32_t ticks;
+  uint32_t thetaRateLimitedAtStart; // generator counter snapshot
+  uint32_t syncSlowTicks;           // ticks with the clock slowed
+  float minTimeScale;               // slowest clock scale used (1 = never)
   unsigned long maxTickUs;
 };
 TrackedLine trk;
@@ -367,103 +460,408 @@ long bedAngleToMotorCounts(float bedAngleDeg) {
                              (double)R_AS5600_COUNTS_PER_MOTOR_REV);
 }
 
-// radialMm accepts SIGNED values:
-//   +radialMm → forward swing  (servo 90° → 150°)
-//   -radialMm → backward swing (servo 90° →  30°)
-// Useful when bed rotation can be avoided by swinging the arm the other way.
-int radialMmToServoAngle(float radialMm) {
-  // Clamp to physical reach: -200mm to +200mm
-  radialMm = constrain(radialMm, -RADIAL_MAX_RADIUS_MM, RADIAL_MAX_RADIUS_MM);
-  // Exact kinematic formula: alpha = 2*asin(|r| / (2*R)), signed by direction
-  float absR = fabs(radialMm);
-  float armSwingDeg = (absR > 0.001f)
-    ? degrees(2.0f * asin(absR / (2.0f * RADIAL_MAX_RADIUS_MM)))
-    : 0.0f;
-  // Apply sign: negative radial = backward swing = subtract from zero
-  if (radialMm < 0.0f) armSwingDeg = -armSwingDeg;
-  int angle = SERVO_ZERO_DEG + (int)lroundf(armSwingDeg);
-  return constrain(angle, SERVO_MIN_ANGLE_DEG, SERVO_MAX_ANGLE_DEG);
-}
-
 long zMmToEncoderCounts(float zMm) {
   return (long)lroundf(zMm * Z_COUNTS_PER_MM);
 }
 
-// Last pulse sent by writeServoDegF(); -1 = unknown (an integer write()
-// happened), forcing the next fractional write to be sent.
-static int currentServoPulseUs = -1;
+// =============================================================================
+// THETA STEPPER DRIVER (28BYJ-48 + ULN2003A, replaces the MG945 servo)
+// =============================================================================
+// Steps are produced by a periodic esp_timer callback (THETA_TIMER_PERIOD_US)
+// that runs thetaGenTick() from ThetaStepper.h. The control loop never steps
+// the motor and never waits for it: it only sets an absolute target (MOVE)
+// or a moving target as position + velocity (TRACK). A slow loop pass (I2C,
+// heater ADC, MQTT) therefore cannot stall the arm, and stepping can never
+// delay the R/Z PID. After thetaInit() only the timer callback writes the
+// ULN2003A pins. Shared generator state is guarded by thetaMux.
+//
+// NOTE: functions here deliberately use only primitive parameter types: the
+// Arduino builder inserts auto-prototypes above this file's #includes.
+static ThetaGen thetaGen;
+static ThetaGenConfig thetaCfg;
+static portMUX_TYPE thetaMux = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t thetaPhase = 0; // index into THETA_HALFSTEP_SEQ
+static volatile bool thetaEnergized = false;
+static volatile bool thetaEnergizeRequest = false;
+static volatile bool thetaReleaseRequest = false;
+static esp_timer_handle_t thetaTimer = nullptr;
+static bool thetaTimerRunning = false;
+// Set only by the operator's THETA ZERO. The stepper is open loop: this flag
+// means "steps counted from a declared reference", NEVER "position verified".
+bool thetaReferenced = false;
+static float thetaCmdTargetMm = 0.0f; // last commanded radius (logs)
+static unsigned long thetaMoveStartMs = 0;
+static bool thetaMoveWatch = false; // a MOVE is supervised/logged
+static unsigned long thetaLastStatusMs = 0;
 
-void setThetaServoAngle(int angle) {
-  currentServoAngle =
-      constrain(angle, SERVO_MIN_ANGLE_DEG, SERVO_MAX_ANGLE_DEG);
-  currentServoAngleFloat = (float)currentServoAngle;
-  servoTheta.write(currentServoAngle);
-  currentServoPulseUs = -1;
+long thetaArmDegToSteps(float armDeg) {
+  return (long)lroundf(armDeg * THETA_STEPS_PER_DEG);
 }
 
-// Fractional-degree servo command. servo.write(int) only has 1 deg steps,
-// which on this swing arm is ~3.5 mm of radius per step; microseconds give
-// ~0.1 deg (~0.35 mm). Only sends a pulse when it actually changes.
-void writeServoDegF(float deg) {
-  deg = constrain(deg, (float)SERVO_MIN_ANGLE_DEG, (float)SERVO_MAX_ANGLE_DEG);
-  currentServoAngleFloat = deg;
-  currentServoAngle = (int)lroundf(deg);
-  int us = servoDegToPulseUs(deg, SERVO_PULSE_MIN_US, SERVO_PULSE_MAX_US);
-  if (us != currentServoPulseUs) {
-    currentServoPulseUs = us;
-    servoTheta.writeMicroseconds(us);
+float thetaStepsToArmDeg(long steps) {
+  return (float)steps / THETA_STEPS_PER_DEG;
+}
+
+// Signed pen radius (mm) -> arm angle (deg); negative = backward swing.
+float thetaArmDegForRadius(float radiusMm) {
+  return swingArmAngleDegForRadius(radiusMm, SWING_ARM_LENGTH_MM);
+}
+
+static void thetaWriteCoils(uint8_t pattern) {
+  digitalWrite(THETA_IN1_PIN, (pattern & 0x1) ? HIGH : LOW);
+  digitalWrite(THETA_IN2_PIN, (pattern & 0x2) ? HIGH : LOW);
+  digitalWrite(THETA_IN3_PIN, (pattern & 0x4) ? HIGH : LOW);
+  digitalWrite(THETA_IN4_PIN, (pattern & 0x8) ? HIGH : LOW);
+}
+
+static void thetaTimerCb(void *arg) {
+  (void)arg;
+  uint32_t nowUs = (uint32_t)micros();
+  int pattern = -1; // -1 = leave the coils as they are
+  portENTER_CRITICAL(&thetaMux);
+  if (thetaReleaseRequest) {
+    thetaReleaseRequest = false;
+    thetaEnergizeRequest = false;
+    thetaGen.mode = THETA_GEN_IDLE;
+    thetaGen.dir = 0;
+    thetaGen.speed = 0.0f;
+    thetaGen.target = thetaGen.pos;
+    thetaEnergized = false;
+    pattern = 0;
+  } else {
+    int8_t s =
+        thetaGenTick(thetaGen, thetaCfg, nowUs, THETA_TIMER_PERIOD_US / 2);
+    if (s != 0) {
+      thetaPhase = thetaNextPhase(thetaPhase, s * THETA_DIR_SIGN);
+      pattern = THETA_HALFSTEP_SEQ[thetaPhase];
+      thetaEnergized = true;
+    } else if (thetaEnergizeRequest) {
+      pattern = THETA_HALFSTEP_SEQ[thetaPhase];
+      thetaEnergized = true;
+    }
+    thetaEnergizeRequest = false;
   }
+  portEXIT_CRITICAL(&thetaMux);
+  if (pattern >= 0)
+    thetaWriteCoils((uint8_t)pattern);
 }
 
-// Tracking-mode servo update: follows the planner's fractional target, with
-// THETA_MAX_SPEED_DEG_PER_S kept as a safety slew clamp. Never blocks.
-// Returns true when the clamp limited this step (the planner keeps the
-// servo below the clamp, so this should stay at zero; it is logged).
-bool trackThetaServo(float targetDeg, float dt) {
-  float maxDelta = THETA_MAX_SPEED_DEG_PER_S * dt;
-  if (maxDelta <= 0.0f)
-    maxDelta = 0.05f;
-  float diff = targetDeg - currentServoAngleFloat;
-  if (fabsf(diff) <= maxDelta) {
-    writeServoDegF(targetDeg);
+// Soft limits are only meaningful (and only enforced) once referenced.
+static void thetaApplyLimits() {
+  portENTER_CRITICAL(&thetaMux);
+  thetaCfg.minPos = (int32_t)thetaArmDegToSteps(THETA_ARM_MIN_DEG);
+  thetaCfg.maxPos = (int32_t)thetaArmDegToSteps(THETA_ARM_MAX_DEG);
+  thetaCfg.limitsActive = thetaReferenced;
+  portEXIT_CRITICAL(&thetaMux);
+}
+
+void thetaInit() {
+  pinMode(THETA_IN1_PIN, OUTPUT);
+  pinMode(THETA_IN2_PIN, OUTPUT);
+  pinMode(THETA_IN3_PIN, OUTPUT);
+  pinMode(THETA_IN4_PIN, OUTPUT);
+  thetaWriteCoils(0); // coils off until the first commanded move
+
+  thetaGenInit(thetaGen);
+  thetaCfg.maxSpeed = THETA_MAX_SPEED;
+  thetaCfg.accel = THETA_ACCELERATION;
+  thetaCfg.startSpeed = THETA_START_SPEED;
+  thetaCfg.trackHorizonUs = THETA_TRACK_HORIZON_US;
+  thetaReferenced = false;
+  thetaApplyLimits();
+
+  esp_timer_create_args_t args = {};
+  args.callback = &thetaTimerCb;
+  args.arg = nullptr;
+  args.dispatch_method = ESP_TIMER_TASK;
+  args.name = "theta_step";
+  args.skip_unhandled_events = true; // no step bursts after a late tick
+  esp_err_t err = esp_timer_create(&args, &thetaTimer);
+  if (err == ESP_OK)
+    err = esp_timer_start_periodic(thetaTimer, THETA_TIMER_PERIOD_US);
+  thetaTimerRunning = (err == ESP_OK);
+
+  Serial.printf("[THETA] 28BYJ-48/ULN2003A on IN1..IN4 = GPIO %d,%d,%d,%d | "
+                "%.4f steps/output rev x gear %.3f x cal %.4f = %.2f "
+                "steps/arm rev (%.4f steps/deg)\n",
+                THETA_IN1_PIN, THETA_IN2_PIN, THETA_IN3_PIN, THETA_IN4_PIN,
+                THETA_MOTOR_STEPS_PER_OUTPUT_REV, THETA_EXTERNAL_GEAR_RATIO,
+                THETA_CALIBRATION_FACTOR, THETA_STEPS_PER_OUTPUT_REV,
+                THETA_STEPS_PER_DEG);
+  Serial.printf("[THETA] Limits %.1f..%.1f deg (%ld..%ld steps) | max %.0f "
+                "steps/s (%.1f deg/s), accel %.0f steps/s^2 | arm L=%.1fmm "
+                "comp k=%.0f\n",
+                THETA_ARM_MIN_DEG, THETA_ARM_MAX_DEG,
+                thetaArmDegToSteps(THETA_ARM_MIN_DEG),
+                thetaArmDegToSteps(THETA_ARM_MAX_DEG), THETA_MAX_SPEED,
+                THETA_MAX_SPEED / THETA_STEPS_PER_DEG, THETA_ACCELERATION,
+                SWING_ARM_LENGTH_MM, SWING_ARM_BED_COMP_SIGN);
+  float reach = swingArmRadiusForAngle(THETA_ARM_MAX_DEG, SWING_ARM_LENGTH_MM);
+  if (reach + 0.01f < RADIAL_MAX_RADIUS_MM) {
+    Serial.printf("[THETA] WARNING: arm reach %.1f mm < RADIAL_MAX_RADIUS_MM "
+                  "%.1f mm; outer moves will hit the soft limit.\n",
+                  reach, RADIAL_MAX_RADIUS_MM);
+  }
+  if (!thetaTimerRunning) {
+    Serial.printf("[THETA] ERROR: step timer failed (%d). Theta disabled.\n",
+                  (int)err);
+  }
+  Serial.println("[THETA] Position NOT referenced. Printing is disabled until "
+                 "the arm is zeroed: jog with \"THETA JOG <deg>\" until the "
+                 "pen is over the bed centre, then send \"THETA ZERO\".");
+}
+
+long thetaPosition() {
+  portENTER_CRITICAL(&thetaMux);
+  long p = thetaGen.pos;
+  portEXIT_CRITICAL(&thetaMux);
+  return p;
+}
+
+// Consistent copy of the generator state for logs/decisions.
+void thetaGetStatus(long &pos, long &target, int &mode, int &dir, float &rate,
+                    unsigned long &rateLimited, unsigned long &limitHits) {
+  portENTER_CRITICAL(&thetaMux);
+  pos = thetaGen.pos;
+  mode = thetaGen.mode;
+  dir = thetaGen.dir;
+  rate = thetaGen.lastRate;
+  rateLimited = thetaGen.rateLimited;
+  limitHits = thetaGen.limitHits;
+  if (thetaGen.mode == THETA_GEN_TRACK)
+    target = (long)lroundf(thetaGen.trackBase);
+  else
+    target = thetaGen.target;
+  portEXIT_CRITICAL(&thetaMux);
+}
+
+unsigned long thetaRateLimitedCount() {
+  portENTER_CRITICAL(&thetaMux);
+  unsigned long n = thetaGen.rateLimited;
+  portEXIT_CRITICAL(&thetaMux);
+  return n;
+}
+
+// True while the generator still has steps to make.
+bool thetaIsMoving() {
+  bool moving;
+  portENTER_CRITICAL(&thetaMux);
+  if (thetaGen.mode == THETA_GEN_MOVE)
+    moving = (thetaGen.pos != thetaGen.target) || thetaGen.dir != 0;
+  else if (thetaGen.mode == THETA_GEN_TRACK)
+    moving = (thetaGen.trackVel != 0.0f) ||
+             (thetaGen.pos != (int32_t)lroundf(thetaGen.trackBase));
+  else
+    moving = false;
+  portEXIT_CRITICAL(&thetaMux);
+  return moving;
+}
+
+bool thetaAtTarget(long steps) {
+  return !thetaIsMoving() && thetaPosition() == steps;
+}
+
+static const char *thetaModeName(int mode) {
+  return mode == THETA_GEN_MOVE ? "MOVE"
+                                : (mode == THETA_GEN_TRACK ? "TRACK" : "IDLE");
+}
+
+void thetaLogStatus(const char *tag) {
+  long pos, target;
+  int mode, dir;
+  float rate;
+  unsigned long rateLimited, limitHits;
+  thetaGetStatus(pos, target, mode, dir, rate, rateLimited, limitHits);
+  Serial.printf("[THETA] %s | tgt %.2f mm | arm %.3f -> %.3f deg | steps "
+                "%ld -> %ld (rem %ld) | rate %.0f steps/s | %s | ref=%s "
+                "coils=%s limHits=%lu\n",
+                tag, thetaCmdTargetMm, thetaStepsToArmDeg(pos),
+                thetaStepsToArmDeg(target), pos, target, target - pos,
+                (mode != THETA_GEN_IDLE && dir != 0) ? rate : 0.0f,
+                thetaModeName(mode), thetaReferenced ? "YES" : "NO",
+                thetaEnergized ? "ON" : "OFF", limitHits);
+}
+
+// Start a point-to-point move to an absolute step target (internal; callers
+// enforce the reference rules).
+static void thetaCommandMove(long steps) {
+  portENTER_CRITICAL(&thetaMux);
+  if (thetaGen.mode != THETA_GEN_MOVE) {
+    thetaGen.mode = THETA_GEN_MOVE;
+    thetaGen.dir = 0;
+    thetaGen.speed = 0.0f;
+  }
+  thetaGen.target = (int32_t)steps;
+  portEXIT_CRITICAL(&thetaMux);
+  thetaMoveStartMs = millis();
+  thetaMoveWatch = true;
+  thetaLastStatusMs = 0;
+}
+
+// Absolute move used by manual XYZ, homing and "THETA <mm>". Requires a
+// reference; the target is clamped to the soft limits (and the clamp logged).
+bool thetaMoveTo(long steps, float radiusMmForLog) {
+  if (!thetaTimerRunning) {
+    Serial.println("[THETA] Refused: step timer not running.");
     return false;
   }
-  writeServoDegF(currentServoAngleFloat + (diff > 0.0f ? maxDelta : -maxDelta));
+  if (!thetaReferenced) {
+    Serial.println("[THETA] Refused: arm not referenced (THETA ZERO first).");
+    return false;
+  }
+  long lo = thetaArmDegToSteps(THETA_ARM_MIN_DEG);
+  long hi = thetaArmDegToSteps(THETA_ARM_MAX_DEG);
+  if (steps < lo || steps > hi) {
+    Serial.printf("[THETA] Target %ld steps (%.2f deg) outside soft limits; "
+                  "clamped.\n",
+                  steps, thetaStepsToArmDeg(steps));
+    steps = (steps < lo) ? lo : hi;
+  }
+  thetaCmdTargetMm = radiusMmForLog;
+  thetaCommandMove(steps);
   return true;
 }
 
-// Controlled, smooth servo slew rate limiter to prevent jerking and maintain synchronization
-bool updateThetaServo(int targetAngle, float dt) {
-  targetAngle = constrain(targetAngle, SERVO_MIN_ANGLE_DEG, SERVO_MAX_ANGLE_DEG);
-  float maxDelta = THETA_MAX_SPEED_DEG_PER_S * dt;
-  if (maxDelta <= 0.0f) maxDelta = 0.5f;
+// Relative jog (calibration). Allowed unreferenced, but then limited to
+// THETA_UNREF_JOG_MAX_DEG per command because no soft limit is known.
+bool thetaJogRelative(float deltaDeg) {
+  if (!thetaTimerRunning) {
+    Serial.println("[THETA] Refused: step timer not running.");
+    return false;
+  }
+  if (!isfinite(deltaDeg) || deltaDeg == 0.0f) {
+    Serial.println("[THETA] Jog: give a non-zero angle in degrees.");
+    return false;
+  }
+  if (!thetaReferenced && fabsf(deltaDeg) > THETA_UNREF_JOG_MAX_DEG) {
+    Serial.printf("[THETA] Refused: unreferenced jogs are limited to +/-%.1f "
+                  "deg per command.\n",
+                  THETA_UNREF_JOG_MAX_DEG);
+    return false;
+  }
+  long target = thetaPosition() + thetaArmDegToSteps(deltaDeg);
+  if (thetaReferenced)
+    return thetaMoveTo(target, swingArmRadiusForAngle(
+                                   thetaStepsToArmDeg(target),
+                                   SWING_ARM_LENGTH_MM));
+  thetaCmdTargetMm = 0.0f; // unknown while unreferenced
+  thetaCommandMove(target);
+  return true;
+}
 
-  float diff = (float)targetAngle - currentServoAngleFloat;
-  if (fabsf(diff) <= maxDelta) {
-    currentServoAngleFloat = (float)targetAngle;
-  } else if (diff > 0.0f) {
-    currentServoAngleFloat += maxDelta;
+// Moving target for coordinated motion: position (steps) now plus
+// feed-forward velocity (steps/s). Called every control tick.
+void thetaTrack(float baseSteps, float velStepsPerS) {
+  uint32_t nowUs = (uint32_t)micros();
+  portENTER_CRITICAL(&thetaMux);
+  if (thetaGen.mode != THETA_GEN_TRACK) {
+    thetaGen.mode = THETA_GEN_TRACK;
+    thetaGen.dir = 0;
+  }
+  thetaGen.trackBase = baseSteps;
+  thetaGen.trackVel = velStepsPerS;
+  thetaGen.trackBaseUs = nowUs;
+  portEXIT_CRITICAL(&thetaMux);
+  thetaMoveWatch = false;
+}
+
+// Stop stepping immediately and hold the current position (coils stay
+// energised so the counted position is preserved).
+void thetaStop() {
+  portENTER_CRITICAL(&thetaMux);
+  thetaGen.mode = THETA_GEN_MOVE;
+  thetaGen.target = thetaGen.pos;
+  thetaGen.dir = 0;
+  thetaGen.speed = 0.0f;
+  thetaGen.trackVel = 0.0f;
+  thetaGen.trackBase = (float)thetaGen.pos;
+  portEXIT_CRITICAL(&thetaMux);
+  thetaMoveWatch = false;
+}
+
+// De-energise the coils. The arm can then be moved by hand, so the
+// reference is dropped.
+void thetaRelease() {
+  thetaStop();
+  if (thetaTimerRunning) {
+    portENTER_CRITICAL(&thetaMux);
+    thetaReleaseRequest = true; // applied by the timer (sole coil writer)
+    portEXIT_CRITICAL(&thetaMux);
   } else {
-    currentServoAngleFloat -= maxDelta;
+    thetaWriteCoils(0);
+    thetaEnergized = false;
   }
+  if (thetaReferenced)
+    Serial.println("[THETA] Coils released: reference LOST (re-zero needed).");
+  thetaReferenced = false;
+  thetaApplyLimits();
+}
 
-  int angleInt = (int)lroundf(currentServoAngleFloat);
-  angleInt = constrain(angleInt, SERVO_MIN_ANGLE_DEG, SERVO_MAX_ANGLE_DEG);
-
-  if (angleInt != currentServoAngle) {
-    currentServoAngle = angleInt;
-    servoTheta.write(currentServoAngle);
-    currentServoPulseUs = -1;
+// Declare the current arm position as arm angle 0 (pen over bed centre).
+// Coils are energised first so the declared zero is a held detent.
+bool thetaSetZero() {
+  if (!thetaTimerRunning) {
+    Serial.println("[THETA] Refused: step timer not running.");
+    return false;
   }
+  if (thetaIsMoving()) {
+    Serial.println("[THETA] Refused: arm still moving.");
+    return false;
+  }
+  portENTER_CRITICAL(&thetaMux);
+  thetaGen.pos = 0;
+  thetaGen.target = 0;
+  thetaGen.trackBase = 0.0f;
+  thetaGen.trackVel = 0.0f;
+  thetaGen.mode = THETA_GEN_MOVE;
+  thetaGen.dir = 0;
+  thetaGen.speed = 0.0f;
+  thetaEnergizeRequest = true; // timer energises the current phase
+  portEXIT_CRITICAL(&thetaMux);
+  thetaReferenced = true;
+  thetaApplyLimits();
+  thetaCmdTargetMm = 0.0f;
+  return true;
+}
 
-  return (currentServoAngle == targetAngle);
+// Loop-side supervision of point-to-point moves: periodic status, a
+// completion message and a timeout. (TRACK moves are supervised by the line
+// state machine.) Never blocks.
+void thetaService() {
+  if (!thetaMoveWatch)
+    return;
+  long pos, target;
+  int mode, dir;
+  float rate;
+  unsigned long rateLimited, limitHits;
+  thetaGetStatus(pos, target, mode, dir, rate, rateLimited, limitHits);
+  if (mode != THETA_GEN_MOVE) {
+    thetaMoveWatch = false;
+    return;
+  }
+  unsigned long now = millis();
+  if (pos == target && dir == 0) {
+    thetaMoveWatch = false;
+    thetaLogStatus("move complete");
+  } else if (now - thetaMoveStartMs > THETA_MOVE_TIMEOUT_MS) {
+    thetaStop();
+    Serial.printf("[THETA] ERROR: move timeout after %lu ms (pos %ld, target "
+                  "%ld). Stopped.\n",
+                  now - thetaMoveStartMs, pos, target);
+    sdLoggerLogEvent("THETA_TIMEOUT");
+  } else if (now - thetaLastStatusMs >= THETA_STATUS_INTERVAL_MS) {
+    thetaLastStatusMs = now;
+    thetaLogStatus("moving");
+  }
 }
 
 static float lastBedAngleDeg = 0.0f;
 static float accumulatedBedAngleDeg = 0.0f;
 
+// Polar IK (verbose; manual moves). Includes the swing-arm sideways
+// correction: bed = theta - k * alpha / 2 (see MotionMath.h).
 bool calculatePolarIK(float nozzleX, float nozzleY, float nozzleZ,
-                      long &targetR_counts, int &targetTheta_servoAngle,
+                      long &targetR_counts, long &targetTheta_steps,
                       long &targetZ_counts) {
 
   float radialR = sqrtf(nozzleX * nozzleX + nozzleY * nozzleY);
@@ -484,34 +882,62 @@ bool calculatePolarIK(float nozzleX, float nozzleY, float nozzleZ,
   advanceBedAngle(nozzleX, nozzleY, BED_ANGLE_HOLD_RADIUS_MM, lastBedAngleDeg,
                   accumulatedBedAngleDeg);
 
-  targetR_counts = bedAngleToMotorCounts(accumulatedBedAngleDeg);
-  targetTheta_servoAngle = radialMmToServoAngle(radialR);
+  float armDeg = thetaArmDegForRadius(radialR);
+  float bedDeg =
+      swingArmBedDeg(accumulatedBedAngleDeg, armDeg, SWING_ARM_BED_COMP_SIGN);
+  targetR_counts = bedAngleToMotorCounts(bedDeg);
+  targetTheta_steps = thetaArmDegToSteps(armDeg);
   targetZ_counts = zMmToEncoderCounts(nozzleZ);
-  Serial.printf("[IK] r=%.2f mm bed=%.3f deg -> R=%ld counts\n", radialR,
-                accumulatedBedAngleDeg, targetR_counts);
+  Serial.printf("[IK] r=%.2f mm theta=%.3f deg arm=%.3f deg bed=%.3f deg -> "
+                "R=%ld counts Theta=%ld steps\n",
+                radialR, accumulatedBedAngleDeg, armDeg, bedDeg,
+                targetR_counts, targetTheta_steps);
 
-  return isfinite(accumulatedBedAngleDeg);
+  return isfinite(bedDeg) && isfinite(armDeg);
 }
 
 // Same polar IK as calculatePolarIK() (same bed-angle accumulation, same
-// swing-arm servo formula, same Z scaling) but silent, with a fractional
-// servo angle, and advancing the bed-angle state passed in (the live globals
-// when executing, copies when planning). Called every control tick.
+// swing-arm correction, same Z scaling) but silent, with a fractional arm
+// angle, and advancing the bed-angle state passed in (the live globals when
+// executing, copies when planning). Called every control tick.
 bool polarTargetsFor(float x, float y, float z, float holdRadiusMm,
                      float &lastRawDeg, float &accDeg, long &rCounts,
-                     float &servoDeg, long &zCounts) {
+                     float &armDeg, long &zCounts) {
   float r = sqrtf(x * x + y * y);
   if (!isfinite(r) || !isfinite(z))
     return false;
   if (r > RADIAL_MAX_RADIUS_MM + 0.001f)
     return false;
   advanceBedAngle(x, y, holdRadiusMm, lastRawDeg, accDeg);
-  rCounts = bedAngleToMotorCounts(accDeg);
-  servoDeg = radialMmToServoDegF(r, RADIAL_MAX_RADIUS_MM, (float)SERVO_ZERO_DEG,
-                                 (float)SERVO_MIN_ANGLE_DEG,
-                                 (float)SERVO_MAX_ANGLE_DEG);
+  armDeg = thetaArmDegForRadius(r);
+  float bedDeg = swingArmBedDeg(accDeg, armDeg, SWING_ARM_BED_COMP_SIGN);
+  rCounts = bedAngleToMotorCounts(bedDeg);
   zCounts = zMmToEncoderCounts(z);
-  return isfinite(accDeg);
+  return isfinite(bedDeg) && isfinite(armDeg);
+}
+
+// After a Theta-only move (bed not moved) the pen is no longer at
+// currentX/Y. Recompute its bed-frame position with the forward kinematics
+// and re-seed the bed-angle accumulator so the next IK has no bed jump.
+void thetaSyncCartesianFromArm(float oldArmDeg, float newArmDeg) {
+  float bedDeg = swingArmBedDeg(accumulatedBedAngleDeg, oldArmDeg,
+                                SWING_ARM_BED_COMP_SIGN);
+  float x = 0.0f, y = 0.0f;
+  swingArmForward(bedDeg, newArmDeg, SWING_ARM_LENGTH_MM,
+                  SWING_ARM_BED_COMP_SIGN, x, y);
+  currentX = x;
+  currentY = y;
+  if (sqrtf(x * x + y * y) >= TRACK_CENTER_HOLD_RADIUS_MM) {
+    float theta = bedDeg + swingArmBedOffsetDeg(newArmDeg,
+                                                SWING_ARM_BED_COMP_SIGN);
+    if (newArmDeg < 0.0f)
+      theta += 180.0f; // backward swing: pen on the opposite ray
+    accumulatedBedAngleDeg = theta;
+    float raw = fmodf(theta, 360.0f);
+    if (raw < 0.0f)
+      raw += 360.0f;
+    lastBedAngleDeg = raw;
+  }
 }
 
 // Bumpless PID (re)start for one axis: clears the integral and seeds the
@@ -527,7 +953,7 @@ void resetAxisPID(int i, long target) {
 void beginNewTargets(const long targets[4]) {
   for (int i = 0; i < 4; i++) {
     if (i == 2)
-      continue; // Theta servo has no PID
+      continue; // Theta stepper has no PID
     resetAxisPID(i, targets[i]);
   }
   lastTimePID = micros();
@@ -549,8 +975,11 @@ float pidElapsedSeconds() {
 void resetManualXYZTarget() {
   manualTarget[0] = encoderCount[0];   // R DC motor
   manualTarget[1] = encoderCount[1];   // Z DC motor
-  manualTarget[2] = currentServoAngle; // Theta Servo
+  manualTarget[2] = thetaPosition();   // Theta stepper (steps)
   manualTarget[3] = encoderCount[3];   // E motor
+  // Hold Theta where it is until a jog is applied (previously the servo
+  // target kept a stale value and could slew to 0 deg on a rejected jog).
+  manualThetaTarget = manualTarget[2];
   beginNewTargets(manualTarget);
 }
 
@@ -570,21 +999,24 @@ void applyPendingManualMove() {
   float nextZ = currentZ + manualMoveDeltaZ;
 
   long targetR_counts = 0, targetZ_counts = 0;
-  int targetTheta_servoAngle = SERVO_MIN_ANGLE_DEG;
+  long targetTheta_steps = thetaPosition();
 
   if (calculatePolarIK(nextX, nextY, nextZ, targetR_counts,
-                       targetTheta_servoAngle, targetZ_counts)) {
+                       targetTheta_steps, targetZ_counts) &&
+      thetaMoveTo(targetTheta_steps, sqrtf(nextX * nextX + nextY * nextY))) {
     currentX = nextX;
     currentY = nextY;
     currentZ = nextZ;
     manualTarget[0] = targetR_counts;
     manualTarget[1] = targetZ_counts;
-    manualServoTarget = targetTheta_servoAngle;
+    manualTarget[2] = targetTheta_steps;
+    manualThetaTarget = targetTheta_steps;
 
     Serial.printf("[MANUAL] XYZ: %.2f %.2f %.2f → Targets (R-counts:%ld "
-                  "Theta-deg:%d Z-counts:%ld)\n",
+                  "Theta-steps:%ld (%.3f deg) Z-counts:%ld)\n",
                   currentX, currentY, currentZ, targetR_counts,
-                  targetTheta_servoAngle, targetZ_counts);
+                  targetTheta_steps, thetaStepsToArmDeg(targetTheta_steps),
+                  targetZ_counts);
 
     beginNewTargets(manualTarget);
   } else {
@@ -1022,7 +1454,7 @@ bool isMagnetDetected() {
 // =============================================================================
 void updateEncoderFromAS5600(int motorIndex) {
   if (motorIndex == 2)
-    return; // Motor 2 is Theta MG945 Servo (no AS5600)
+    return; // Motor 2 is the Theta stepper (no AS5600)
   if (!as5600Ready)
     return;
   if (!encoderPresent[motorIndex])
@@ -1152,7 +1584,7 @@ void initAS5600() {
 
   for (int i = 0; i < 4; i++) {
     if (i == 2)
-      continue; // Skip Motor 2 (Theta MG945 Servo)
+      continue; // Skip Motor 2 (Theta stepper)
     if (!selectI2CChannel(motorToChannel[i])) {
       as5600Ready = false;
       Serial.printf("[AS5600] Axis %d (Ch %d) unavailable.\n", i,
@@ -1206,8 +1638,16 @@ void checkAllEncoders() {
   Serial.println("\n[DIAG] ===== Cosmic Polar 400 Diagnostics =====");
   for (int i = 0; i < 4; i++) {
     if (i == 2) {
-      Serial.printf("[DIAG] Theta Axis (Servo) | Angle: %d deg | Pin: %d\n",
-                    currentServoAngle, THETA_SERVO_PIN);
+      long tp = thetaPosition();
+      Serial.printf("[DIAG] Theta Axis (stepper) | Pos: %ld steps | Arm: "
+                    "%.3f deg | r: %.2f mm | ref=%s coils=%s | GPIO "
+                    "%d,%d,%d,%d\n",
+                    tp, thetaStepsToArmDeg(tp),
+                    swingArmRadiusForAngle(thetaStepsToArmDeg(tp),
+                                           SWING_ARM_LENGTH_MM),
+                    thetaReferenced ? "YES" : "NO",
+                    thetaEnergized ? "ON" : "OFF", THETA_IN1_PIN,
+                    THETA_IN2_PIN, THETA_IN3_PIN, THETA_IN4_PIN);
       continue;
     }
     if (!selectI2CChannel(motorToChannel[i])) {
@@ -1317,7 +1757,7 @@ static int lastMotorDir[4] = {0, 0, 0, 0};
 
 float calculatePID(int i, long targetPosition, float dt) {
   if (i == 2)
-    return 0.0f; // Motor 2 is MG945 Servo (no DC PID)
+    return 0.0f; // Motor 2 is the Theta stepper (no DC PID)
 
   long error = targetPosition - encoderCount[i];
   PIDTerms t = pidStep(error, dt, Kp[i], Ki[i], Kd[i], integral[i],
@@ -1338,8 +1778,8 @@ float calculatePID(int i, long targetPosition, float dt) {
 
 void driveMotor(int i, float output, float dt = 0.005f) {
   if (i == 2) {
-    // Theta MG945 Servo position control handled separately via
-    // updateThetaServo()
+    // Theta is a stepper driven by its own step generator (thetaMoveTo /
+    // thetaTrack), not by a DC H-bridge.
     return;
   }
 
@@ -1413,8 +1853,10 @@ void driveMotor(int i, float output, float dt = 0.005f) {
   }
 }
 
-// Stops every DC output without printing (safe to call every loop).
+// Stops every DC output and halts Theta stepping without printing (safe to
+// call every loop). Theta coils stay energised so its position is held.
 void stopAllMotorsSilent() {
+  thetaStop();
   for (int m = 0; m < 4; m++) {
     lastMotorPwm[m] = 0;
     lastMotorDir[m] = 0;
@@ -1472,10 +1914,34 @@ long trackAxis(int i, long target, float dt) {
   return error;
 }
 
+// --- Encoderless E (extruder) ---
+// The E encoder is optional at init. Without it encoderCount[3] never
+// changes, so a closed-loop E move can never reach its target: the motor ran
+// at its 190-PWM floor until the 15 s timeout aborted the line. Explicit
+// behaviour now: with no E encoder the E motor is held OFF and every E target
+// counts as reached (extrusion is skipped, announced once per print).
+bool eClosedLoopAvailable() { return encoderPresent[3]; }
+
+bool servoAxisE(long target, float dt) {
+  if (!eClosedLoopAvailable()) {
+    driveMotor(3, 0.0f, dt);
+    return true;
+  }
+  return servoAxisToTarget(3, target, dt);
+}
+
+long trackAxisE(long target, float dt) {
+  if (!eClosedLoopAvailable()) {
+    driveMotor(3, 0.0f, dt);
+    return 0;
+  }
+  return trackAxis(3, target, dt);
+}
+
 // Plans the straight line from the current commanded position to the target.
 // Interpolation is Cartesian: the line is parameterised by arc length s and
 // a trapezoidal s(t); the path speed is lowered until neither the bed nor the
-// servo exceeds its tracking limit anywhere on the line. Does not move
+// Theta arm exceeds its tracking limit anywhere on the line. Does not move
 // anything except (when the line starts at the bed centre) committing the
 // pre-rotation heading to the bed-angle accumulator.
 bool planTrackedLine(float tx, float ty, float tz, float te) {
@@ -1526,10 +1992,8 @@ bool planTrackedLine(float tx, float ty, float tz, float te) {
   // Joint-rate scan (on copies of the bed-angle state) and speed limiting.
   trk.rates = scanLineRates(trk.x0, trk.y0, trk.dx, trk.dy, trk.length,
                             TRACK_CENTER_HOLD_RADIUS_MM, lastRaw, acc,
-                            RADIAL_MAX_RADIUS_MM, (float)SERVO_ZERO_DEG,
-                            (float)SERVO_MIN_ANGLE_DEG,
-                            (float)SERVO_MAX_ANGLE_DEG, TRACK_SCAN_STEP_MM,
-                            TRACK_SCAN_MAX_SAMPLES);
+                            SWING_ARM_LENGTH_MM, SWING_ARM_BED_COMP_SIGN,
+                            TRACK_SCAN_STEP_MM, TRACK_SCAN_MAX_SAMPLES);
   const float countsPerBedDeg = (R_BED_DIAMETER_MM / R_MOTOR_PULLEY_DIAMETER_MM) *
                                 R_AS5600_COUNTS_PER_MOTOR_REV / 360.0f;
   float bedMaxDegPerS = R_TRACK_MAX_COUNTS_PER_S / countsPerBedDeg;
@@ -1542,10 +2006,19 @@ bool planTrackedLine(float tx, float ty, float tz, float te) {
 
   long rEnd = 0, zEnd = 0;
   float la = lastRaw, aa = acc;
-  float sEnd = currentServoAngleFloat;
-  polarTargetsFor(tx, ty, tz, TRACK_CENTER_HOLD_RADIUS_MM, la, aa, rEnd, sEnd,
-                  zEnd);
-  trk.servoEndDeg = sEnd;
+  float armEnd = 0.0f;
+  polarTargetsFor(tx, ty, tz, TRACK_CENTER_HOLD_RADIUS_MM, la, aa, rEnd,
+                  armEnd, zEnd);
+  // |r| along a straight line is largest at an endpoint, so checking both
+  // ends against the arm's soft limits covers the whole line.
+  float armStart = thetaArmDegForRadius(r0);
+  if (armEnd > THETA_ARM_MAX_DEG + 1e-3f || armStart > THETA_ARM_MAX_DEG + 1e-3f) {
+    Serial.printf("[PLAN] Line needs arm %.2f deg > limit %.2f deg.\n",
+                  armEnd > armStart ? armEnd : armStart, THETA_ARM_MAX_DEG);
+    return false;
+  }
+  trk.armEndDeg = armEnd;
+  trk.thetaEndSteps = thetaArmDegToSteps(armEnd);
 
   if (preRotate) {
     lastBedAngleDeg = lastRaw;
@@ -1554,19 +2027,24 @@ bool planTrackedLine(float tx, float ty, float tz, float te) {
   trk.phase = preRotate ? TRK_PREROTATE : TRK_TRACK;
   trk.peakErrR = 0;
   trk.peakErrZ = 0;
+  trk.peakLagTheta = 0;
   trk.ticks = 0;
-  trk.servoClampTicks = 0;
+  trk.thetaRateLimitedAtStart = thetaRateLimitedCount();
+  trk.syncSlowTicks = 0;
+  trk.minTimeScale = 1.0f;
   trk.maxTickUs = 0;
 
   bool floorBound =
       trk.vPlanned <= PLOT_MIN_FEED_MM_PER_S + 1e-6f &&
       (trk.rates.bedDegPerMm * trk.vPlanned > bedMaxDegPerS ||
-       trk.rates.servoDegPerMm * trk.vPlanned > THETA_TRACK_MAX_DEG_PER_S);
+       trk.rates.armDegPerMm * trk.vPlanned > THETA_TRACK_MAX_DEG_PER_S);
   Serial.printf("[PLAN] line %d: (%.2f,%.2f)->(%.2f,%.2f) L=%.2fmm v=%.2fmm/s "
-                "T=%.2fs bed=%.2fdeg/mm servo=%.3fdeg/mm rmin=%.2fmm%s%s\n",
+                "T=%.2fs bed=%.2fdeg/mm arm=%.3fdeg/mm rmin=%.2fmm | Theta "
+                "%.2fmm %.3fdeg -> %.2fmm %.3fdeg (%ld steps)%s%s\n",
                 myconut, trk.x0, trk.y0, tx, ty, trk.length, trk.vPlanned,
                 trk.prof.total, trk.rates.bedDegPerMm,
-                trk.rates.servoDegPerMm, trk.rates.minRadiusMm,
+                trk.rates.armDegPerMm, trk.rates.minRadiusMm, r0, armStart,
+                sqrtf(tx * tx + ty * ty), armEnd, trk.thetaEndSteps,
                 preRotate ? " [pre-rotate]" : "",
                 floorBound ? " [WARN passes near centre: axes may lag]" : "");
   return true;
@@ -1576,16 +2054,42 @@ bool planTrackedLine(float tx, float ty, float tz, float te) {
 // PID state is reset ONCE per line here, never per tick.
 void startTrackedLine() {
   long rC = setpoint[0], zC = setpoint[1];
-  float sDeg = currentServoAngleFloat;
+  float armDeg = thetaStepsToArmDeg(thetaPosition());
   polarTargetsFor(trk.x0, trk.y0, trk.z0, TRACK_CENTER_HOLD_RADIUS_MM,
-                  lastBedAngleDeg, accumulatedBedAngleDeg, rC, sDeg, zC);
-  long targets[4] = {rC, zC, (long)lroundf(sDeg),
+                  lastBedAngleDeg, accumulatedBedAngleDeg, rC, armDeg, zC);
+  long thetaStart = thetaArmDegToSteps(armDeg);
+  long targets[4] = {rC, zC, thetaStart,
                      (long)lroundf(trk.e0 * STEPS_PER_MM_E)};
   for (int i = 0; i < 4; i++)
     setpoint[i] = targets[i];
   beginNewTargets(targets);
-  trk.startUs = micros();
+  // Theta holds the line start (normally where it already is) until the
+  // trajectory clock starts moving the target.
+  thetaTrack((float)thetaStart, 0.0f);
+  trk.startMs = millis();
+  trk.lastUs = micros();
+  trk.tTraj = 0.0f;
   sysState = STATE_MOTION_TRACK;
+}
+
+// Trajectory clock scale for one axis lag: 1 below soft, 0 at/after hard.
+float syncTimeScale(long lag, long soft, long hard) {
+  if (lag <= soft)
+    return 1.0f;
+  if (lag >= hard)
+    return 0.0f;
+  return 1.0f - (float)(lag - soft) / (float)(hard - soft);
+}
+
+// Theta target (fractional steps) at trajectory time t of the current line.
+float trackThetaStepsAt(float t) {
+  if (t > trk.prof.total)
+    t = trk.prof.total;
+  float s = trapezoidDistance(trk.prof, t);
+  float u = (trk.length > 1e-6f) ? s / trk.length : 1.0f;
+  float px = trk.x0 + u * trk.dx;
+  float py = trk.y0 + u * trk.dy;
+  return thetaArmDegForRadius(sqrtf(px * px + py * py)) * THETA_STEPS_PER_DEG;
 }
 
 // True while any DC motor is energised or a motion sequence owns the
@@ -1595,7 +2099,9 @@ bool isMotionBusy() {
   if (isPrinterActive())
     return true;
   if (sysState == STATE_HOMING_SEEK || sysState == STATE_HOMING_ZERO ||
-      sysState == STATE_HOMING_STANDOFF)
+      sysState == STATE_HOMING_STANDOFF || sysState == STATE_HOMING_THETA)
+    return true;
+  if (thetaIsMoving())
     return true;
   for (int m = 0; m < 4; m++) {
     if (lastMotorPwm[m] != 0)
@@ -1631,7 +2137,7 @@ void startDirectAxisMove(int axis, long target) {
     // Hold the other axes where they are unless a test move is in progress.
     targets[i] = chaining ? setpoint[i] : encoderCount[i];
   }
-  targets[2] = currentServoAngle;
+  targets[2] = thetaPosition(); // Theta holds still during R/Z tests
   targets[axis] = target;
   for (int i = 0; i < 4; i++)
     setpoint[i] = targets[i];
@@ -1649,11 +2155,108 @@ void abortMotion(const char *reason) {
   Serial.printf("[SAFETY] R T:%ld E:%ld | Z T:%ld E:%ld | E T:%ld E:%ld\n",
                 setpoint[0], encoderCount[0], setpoint[1], encoderCount[1],
                 setpoint[3], encoderCount[3]);
+  thetaLogStatus("halted by abort");
   sdLoggerLogEvent("MOTION_ABORT", reason);
   directAxisMove = false;
   manualMovePending = false;
   pausedPrintState = STATE_IDLE;
   sysState = STATE_IDLE;
+}
+
+// Single entry point for HOME (serial and MQTT). Only from IDLE: homing
+// used to be startable in the middle of a print from the serial console.
+void startHoming() {
+  if (sysState != STATE_IDLE || pausedPrintState != STATE_IDLE) {
+    Serial.println("[HOME] Refused: machine busy (send STOP first).");
+    return;
+  }
+  r_home = false;
+  z_home = false;
+  homingStartMs = millis();
+  if (!thetaReferenced) {
+    Serial.println("[HOME] Theta is NOT referenced and has no home switch: "
+                   "the arm will not be moved. Zero it with THETA JOG / "
+                   "THETA ZERO.");
+  }
+  sysState = STATE_HOMING_SEEK;
+}
+
+// Serial Theta commands (cmd is upper-case):
+//   THETA?            status
+//   THETA ZERO        declare current arm position = 0 (pen over bed centre)
+//   THETA JOG <deg>   relative arm jog (unreferenced: max +/-10 deg)
+//   THETA OFF         de-energise coils (drops the reference)
+//   THETA <mm>        absolute signed pen radius (referenced only)
+// Everything except THETA? needs an idle machine.
+void handleThetaCommand(const String &cmd) {
+  if (cmd == "THETA?") {
+    thetaLogStatus("status");
+    return;
+  }
+  if (sysState != STATE_IDLE || pausedPrintState != STATE_IDLE) {
+    Serial.println("[THETA] Refused: machine busy (Theta commands need IDLE; "
+                   "send STOP first).");
+    return;
+  }
+  sdLoggerLogEvent("CMD_THETA", cmd.c_str());
+
+  if (cmd == "THETA ZERO") {
+    if (thetaSetZero()) {
+      currentX = 0.0f; // arm 0 = pen over the bed centre
+      currentY = 0.0f;
+      Serial.println("[THETA] Zero DECLARED by operator: arm = 0 deg (pen over "
+                     "bed centre). Open loop: this is a reference, not a "
+                     "measurement.");
+      thetaLogStatus("referenced");
+    }
+    return;
+  }
+  if (cmd == "THETA OFF") {
+    thetaRelease();
+    thetaLogStatus("released");
+    return;
+  }
+  if (cmd.startsWith("THETA JOG ")) {
+    float deg = cmd.substring(10).toFloat();
+    float oldArm = thetaStepsToArmDeg(thetaPosition());
+    if (thetaJogRelative(deg)) {
+      long pos, target;
+      int mode, dir;
+      float rate;
+      unsigned long rl, lh;
+      thetaGetStatus(pos, target, mode, dir, rate, rl, lh);
+      Serial.printf("[THETA] Jog %+.2f deg -> target %ld steps%s\n", deg,
+                    target,
+                    thetaReferenced ? "" : " (UNREFERENCED: watch the arm)");
+      if (thetaReferenced)
+        thetaSyncCartesianFromArm(oldArm, thetaStepsToArmDeg(target));
+      thetaLogStatus("jog start");
+    }
+    return;
+  }
+  // THETA <mm>
+  String arg = cmd.substring(6);
+  arg.trim();
+  if (arg.length() == 0) {
+    Serial.println("[THETA] Usage: THETA <mm> | THETA JOG <deg> | THETA ZERO "
+                   "| THETA OFF | THETA?");
+    return;
+  }
+  float radialMm = arg.toFloat();
+  if (fabsf(radialMm) > RADIAL_MAX_RADIUS_MM) {
+    Serial.printf("[THETA] Refused: |%.2f| mm exceeds %.1f mm.\n", radialMm,
+                  RADIAL_MAX_RADIUS_MM);
+    return;
+  }
+  float armDeg = thetaArmDegForRadius(radialMm);
+  long steps = thetaArmDegToSteps(armDeg);
+  float oldArm = thetaStepsToArmDeg(thetaPosition());
+  Serial.printf("[TEST] Theta target %.2f mm -> arm %.3f deg -> %ld steps\n",
+                radialMm, armDeg, steps);
+  if (thetaMoveTo(steps, radialMm)) {
+    thetaSyncCartesianFromArm(oldArm, armDeg);
+    thetaLogStatus("move start");
+  }
 }
 
 void captureAndLogMotion(const char *stateStr) {
@@ -1667,9 +2270,9 @@ void captureAndLogMotion(const char *stateStr) {
                      (R_MOTOR_PULLEY_DIAMETER_MM / R_BED_DIAMETER_MM) * 360.0f;
   long rErrorCounts = setpoint[0] - encoderCount[0];
 
-  // Theta axis
+  // Theta axis (target radius, actual stepper position in steps)
   float thetaTargetMm = sqrtf(currentX * currentX + currentY * currentY);
-  int thetaServoDeg = currentServoAngle;
+  int thetaSteps = (int)thetaPosition();
 
   // Z axis
   float zTargetMm = (float)setpoint[1] / Z_COUNTS_PER_MM;
@@ -1679,7 +2282,7 @@ void captureAndLogMotion(const char *stateStr) {
   sdLoggerLogMotion(
       rTargetDeg, rActualDeg, rErrorCounts,
       rawEncoderAngle[0], encoderCount[0], lastMotorPwm[0], lastMotorDir[0],
-      thetaTargetMm, thetaServoDeg,
+      thetaTargetMm, thetaSteps,
       zTargetMm, zActualMm, zErrorMm,
       encoderCount[1], lastMotorPwm[1], lastMotorDir[1],
       stateStr
@@ -1725,19 +2328,9 @@ void mk9Setup() {
   pinMode(BED_HEATER_PIN, OUTPUT);
   digitalWrite(BED_HEATER_PIN, LOW);
 
-  // Initialize MG945 Servo for Theta Axis
- 
-  // Allocate Timer 3 only to avoid colliding with analogWrite LEDC timers (Timer 0)
-  ESP32PWM::allocateTimer(0);
-  ESP32PWM::allocateTimer(1);
-  ESP32PWM::allocateTimer(2);
-  ESP32PWM::allocateTimer(3);
-
-  servoTheta.setPeriodHertz(50);
-  servoTheta.attach(THETA_SERVO_PIN, SERVO_PULSE_MIN_US, SERVO_PULSE_MAX_US);
-  setThetaServoAngle(SERVO_ZERO_DEG);
-  Serial.printf("[SERVO] MG945 Theta Servo attached to GPIO %d (Zero: %d deg)\n",
-                THETA_SERVO_PIN, SERVO_ZERO_DEG);
+  // Theta axis: 28BYJ-48 stepper on a ULN2003A (no servo, no LEDC timers).
+  // Coils start OFF and the position starts UNREFERENCED: nothing moves.
+  thetaInit();
 
   // Initialize SD Card via SPI
   setupBegin("Initializing SD...");
@@ -1760,6 +2353,10 @@ void mk9Setup() {
   setupStep(as5600Ready ? "AS5600 initialized."
                         : "AS5600 degraded/unavailable, continuing.",
             t0);
+  if (!eClosedLoopAvailable()) {
+    Serial.println("[E] No E encoder: E motor will be held OFF and extrusion "
+                   "skipped (encoderless E is not driven open-loop).");
+  }
 
   mqttClient.setId("cosmic3d-mk9-as5600");
   mqttClient.setConnectionTimeout(2000);
@@ -1842,10 +2439,7 @@ void mk9Loop() {
     if (serCmd == "HOME") {
       Serial.println("[CMD] Homing Cosmic Polar 400...");
       sdLoggerLogEvent("CMD_HOME");
-      r_home = false;
-      z_home = false;
-      theta_home = false;
-      sysState = STATE_HOMING_SEEK;
+      startHoming();
     } else if (serCmd.startsWith("R ")) {
       float bedDeg = serCmd.substring(2).toFloat();
       long rCounts = bedAngleToMotorCounts(bedDeg);
@@ -1853,13 +2447,8 @@ void mk9Loop() {
                     rCounts);
       sdLoggerLogEvent("CMD_MOVE_R", serCmd.c_str());
       startDirectAxisMove(0, rCounts);
-    } else if (serCmd.startsWith("THETA ")) {
-      float radialMm = serCmd.substring(6).toFloat();
-      int sAngle = radialMmToServoAngle(radialMm);
-      setThetaServoAngle(sAngle);
-      Serial.printf("[TEST] Theta Target: %.2f mm → Servo %d deg\n", radialMm,
-                    sAngle);
-      sdLoggerLogEvent("CMD_MOVE_THETA", serCmd.c_str());
+    } else if (serCmd == "THETA?" || serCmd.startsWith("THETA ")) {
+      handleThetaCommand(serCmd);
     } else if (serCmd.startsWith("Z ")) {
       float zMm = serCmd.substring(2).toFloat();
       long zCounts = zMmToEncoderCounts(zMm);
@@ -1959,10 +2548,7 @@ void mk9Loop() {
 
         if (command == "home" && sysState == STATE_IDLE) {
           Serial.println("[HOME] Polar Homing all axes...");
-          r_home = false;
-          z_home = false;
-          theta_home = false;
-          sysState = STATE_HOMING_SEEK;
+          startHoming();
         } else if (command == "stop") {
           Serial.println("[CMD] Stop.");
           stopAllMotors();
@@ -2078,7 +2664,12 @@ void mk9Loop() {
         }
       }
 
-      if (valid) {
+      if (valid && !thetaReferenced) {
+        // Every Cartesian jog moves the arm; with no reference its soft
+        // limits are unknown.
+        Serial.println("[MANUAL] XYZ jog refused: Theta not referenced "
+                       "(THETA JOG / THETA ZERO first).");
+      } else if (valid) {
         if (isActivePrintState(sysState)) {
           queueManualMove(dx, dy, dz);
           pausedPrintState = sysState;
@@ -2131,6 +2722,10 @@ void mk9Loop() {
         }
         if (controlledEncoderFault(true)) {
           Serial.println("[MOTION] Print refused: encoder feedback not valid.");
+        } else if (!thetaReferenced) {
+          Serial.println("[MOTION] Print refused: Theta arm not referenced. "
+                         "Jog it with \"THETA JOG <deg>\" until the pen is "
+                         "over the bed centre, then send \"THETA ZERO\".");
         } else {
           directAxisMove = false;
           sysState = STATE_MOTION_OPEN;
@@ -2174,7 +2769,9 @@ void mk9Loop() {
     if (manualMovePending)
       applyPendingManualMove();
 
-    bool thetaReached = updateThetaServo(manualServoTarget, dt);
+    // Theta runs its own trapezoidal move (started in applyPendingManualMove);
+    // here we only check whether it has arrived.
+    bool thetaReached = thetaAtTarget(manualThetaTarget);
 
     bool rReached = servoAxisToTarget(0, manualTarget[0], dt);
     bool zReached = servoAxisToTarget(1, manualTarget[1], dt);
@@ -2201,7 +2798,17 @@ void mk9Loop() {
       Serial.println("[HOME] R Bed reference sensor bypassed (current position "
                      "set as 0 deg).");
     }
-    // Z Height Homing (drives DOWN towards Z_LIMIT_PIN at bed)
+    // Z Height Homing (drives DOWN towards Z_LIMIT_PIN at bed), bounded by
+    // Z_HOMING_TIMEOUT_MS: a broken switch or wire no longer drives Z into
+    // the bed forever.
+    if (!z_home && millis() - homingStartMs > Z_HOMING_TIMEOUT_MS) {
+      analogWrite(motorPinB2, 0);
+      analogWrite(motorPinB1, 0);
+      Serial.printf("[HOME] Z limit switch not triggered within %lu ms.\n",
+                    Z_HOMING_TIMEOUT_MS);
+      abortMotion("homing: Z limit switch timeout");
+      break;
+    }
     if (!z_home) {
       analogWrite(motorPinB2, Z_HOMING_PWM);
       analogWrite(motorPinB1, 0);
@@ -2213,14 +2820,11 @@ void mk9Loop() {
         Serial.println("[HOME] Z Limit switch reached.");
       }
     }
-    // Theta Servo Homing
-    if (!theta_home) {
-      setThetaServoAngle(SERVO_MIN_ANGLE_DEG);
-      theta_home = true;
-      Serial.println("[HOME] Theta MG945 Servo homed to 0 deg.");
-    }
+    // Theta is NOT moved here: there is no Theta switch, and swinging the
+    // arm while the pen descends onto the bed would drag it. A referenced
+    // arm returns to its zero in STATE_HOMING_THETA, after the Z standoff.
 
-    if (r_home && z_home && theta_home) {
+    if (r_home && z_home) {
       sysState = STATE_HOMING_ZERO;
     }
     break;
@@ -2249,15 +2853,11 @@ void mk9Loop() {
 
     setpointHome[0] = 0;
     setpointHome[1] = zMmToEncoderCounts(10.0f); // 10 mm standoff
-    setpointHome[2] = 80;
+    setpointHome[2] = 0;                         // Theta arm zero (steps)
     setpointHome[3] = 0;
 
-    servoTheta.write(90);
-
-    setThetaServoAngle(SERVO_MAX_ANGLE_DEG);
-    vTaskDelay(pdMS_TO_TICKS(300));
-    setThetaServoAngle(90);
-
+    // (The old servo sweep 0 -> 90 -> 180 -> 90 deg with a blocking 300 ms
+    // delay is gone: it drove the arm far outside its 20..140 deg window.)
     beginNewTargets(setpointHome);
     Serial.println("[HOME] Moving Z to standoff (10 mm)...");
     sysState = STATE_HOMING_STANDOFF;
@@ -2269,7 +2869,6 @@ void mk9Loop() {
 
     updateEncoderFromAS5600(0);
     updateEncoderFromAS5600(1);
-    servoTheta.write(80);
 
     if (controlledEncoderFault(false)) {
       abortMotion("homing: R/Z encoder feedback lost");
@@ -2279,30 +2878,52 @@ void mk9Loop() {
     long zError = setpointHome[1] - encoderCount[1];
     if (abs(zError) <= MOTION_TOLERANCE_COUNTS) {
       stopAllMotors();
-      currentX = HOME_X;
-      currentY = HOME_Y;
       currentZ = 10.0f;
       currentE = 0.0f;
-      // The loop above physically holds the servo with servoTheta.write(80)
-      // but the tracked angle was left at 90 from HOMING_ZERO, so the first
-      // line started with a 10 deg servo slew while the bed was already
-      // moving. Sync the bookkeeping to the real position (no new motion).
-      setThetaServoAngle(SERVO_ZERO_DEG);
       // Make the shared setpoints describe the homed position. They used to
       // stay at their old values (Z = 0), so the next serial "R" test move
       // also drove Z back down to 0 counts.
       setpoint[0] = encoderCount[0];
       setpoint[1] = setpointHome[1];
-      setpoint[2] = currentServoAngle;
       setpoint[3] = encoderCount[3];
-      Serial.println("[HOME] Polar homing sequence complete ✅");
-      sdLoggerLogEvent("HOMING_COMPLETE");
-      captureAndLogMotion("IDLE");
-      sysState = STATE_IDLE;
+      if (thetaReferenced && thetaMoveTo(setpointHome[2], 0.0f)) {
+        // Pen is lifted now: bring the arm to its zero (pen over centre).
+        Serial.println("[HOME] Z standoff reached. Returning Theta arm to "
+                       "zero (soft-limited, timed)...");
+        motionTargetStartMs = millis();
+        sysState = STATE_HOMING_THETA;
+      } else {
+        setpoint[2] = thetaPosition();
+        currentX = HOME_X; // meaningless until Theta is referenced; prints
+        currentY = HOME_Y; // and XYZ jogs are refused until then
+        Serial.println("[HOME] R/Z homed. Theta NOT referenced: arm left "
+                       "where it is (THETA JOG / THETA ZERO to reference).");
+        sdLoggerLogEvent("HOMING_COMPLETE", "theta unreferenced");
+        captureAndLogMotion("IDLE");
+        sysState = STATE_IDLE;
+      }
     } else if (millis() - motionTargetStartMs > MOTION_TIMEOUT_MS) {
       abortMotion("homing: Z standoff not reached in 15 s");
     } else {
       driveMotor(1, calculatePID(1, setpointHome[1], dt), dt);
+    }
+    break;
+  }
+
+  case STATE_HOMING_THETA: {
+    // Bounded, soft-limited return of a REFERENCED arm to its zero. Open
+    // loop: arrival means "commanded steps issued", not "position sensed".
+    if (thetaAtTarget(setpointHome[2])) {
+      currentX = HOME_X;
+      currentY = HOME_Y;
+      setpoint[2] = setpointHome[2];
+      Serial.println("[HOME] Polar homing sequence complete ✅ (Theta at its "
+                     "declared zero)");
+      sdLoggerLogEvent("HOMING_COMPLETE");
+      captureAndLogMotion("IDLE");
+      sysState = STATE_IDLE;
+    } else if (millis() - motionTargetStartMs > MOTION_TIMEOUT_MS) {
+      abortMotion("homing: Theta did not reach zero in 15 s");
     }
     break;
   }
@@ -2323,6 +2944,11 @@ void mk9Loop() {
       sdLoggerStartSession();
     }
     sdLoggerLogEvent("PRINT_START", fileName.c_str());
+    if (!eClosedLoopAvailable()) {
+      Serial.println("[E] No E encoder: E motor held OFF for this print, "
+                     "extrusion values are ignored.");
+      sdLoggerLogEvent("E_DISABLED", "no encoder");
+    }
 
     dwellStart = millis();
     sysState = STATE_MOTION_DWELL;
@@ -2354,7 +2980,7 @@ void mk9Loop() {
       break;
     }
     sdLoggerLogGcode(myconut, motionLine.c_str(), targetX, targetY, targetZ, 0,
-                     currentServoAngle, 0);
+                     (int)trk.thetaEndSteps, 0);
     startTrackedLine();
     break;
   }
@@ -2371,8 +2997,10 @@ void mk9Loop() {
   // --- COORDINATED R-THETA LINE EXECUTION ---
   // Motion planner and axis controllers share ONE timeline: each tick reads
   // the encoders, evaluates s(t), converts that single Cartesian point to
-  // R/Z/E/Theta targets, then runs the R PID and updates the servo in the
-  // same pass. Nothing here blocks and no axis waits for another.
+  // R/Z/E/Theta targets, then runs the R PID and hands the Theta stepper its
+  // target (position + feed-forward velocity) in the same pass. The stepper
+  // itself steps from its timer, so nothing here blocks. The trajectory
+  // clock is slowed if R or Theta lags, so neither can run ahead.
   case STATE_MOTION_TRACK: {
     unsigned long tickStartUs = micros();
     float dt = pidElapsedSeconds();
@@ -2390,12 +3018,15 @@ void mk9Loop() {
       // Pen at the bed centre: turn the bed to the line heading first.
       bool rOk = servoAxisToTarget(0, setpoint[0], dt);
       bool zOk = servoAxisToTarget(1, setpoint[1], dt);
-      bool eOk = servoAxisToTarget(3, setpoint[3], dt);
-      // Theta servo is left where it is (pen stays at the centre).
-      if (rOk && zOk && eOk) {
+      bool eOk = servoAxisE(setpoint[3], dt);
+      // Theta holds the line start (pen stays at the centre).
+      bool thOk = thetaAtTarget(setpoint[2]);
+      if (rOk && zOk && eOk && thOk) {
         long targets[4] = {setpoint[0], setpoint[1], setpoint[2], setpoint[3]};
         beginNewTargets(targets);
-        trk.startUs = micros();
+        trk.startMs = millis();
+        trk.lastUs = micros();
+        trk.tTraj = 0.0f;
         trk.phase = TRK_TRACK;
       } else if (millis() - motionTargetStartMs > MOTION_TIMEOUT_MS) {
         abortMotion("pre-rotation timeout (bed heading not reached in 15 s)");
@@ -2404,7 +3035,41 @@ void mk9Loop() {
     }
 
     if (trk.phase == TRK_TRACK) {
-      float t = (float)(micros() - trk.startUs) * 1e-6f;
+      // Trajectory clock: wall time, scaled by k in [0,1] when an axis lags
+      // its moving target (lags measured against the previous tick's
+      // setpoints, i.e. before they are advanced).
+      unsigned long nowUs = micros();
+      float wallDt = (float)(nowUs - trk.lastUs) * 1e-6f;
+      trk.lastUs = nowUs;
+      if (wallDt > PID_DT_MAX_S)
+        wallDt = PID_DT_MAX_S;
+      long lagTheta = labs(setpoint[2] - thetaPosition());
+      if (lagTheta > trk.peakLagTheta)
+        trk.peakLagTheta = lagTheta;
+      float k = 1.0f;
+      if (TRACK_SYNC_ENABLE) {
+        long lagR = labs(setpoint[0] - encoderCount[0]);
+        float kR = syncTimeScale(lagR, R_SYNC_SOFT_ERR_COUNTS,
+                                 R_SYNC_HARD_ERR_COUNTS);
+        float kT = syncTimeScale(lagTheta, THETA_SYNC_SOFT_ERR_STEPS,
+                                 THETA_SYNC_HARD_ERR_STEPS);
+        k = (kR < kT) ? kR : kT;
+        if (k < 1.0f)
+          trk.syncSlowTicks++;
+        if (k < trk.minTimeScale)
+          trk.minTimeScale = k;
+      }
+      trk.tTraj += wallDt * k;
+      // A clock held at zero forever (axis stalled below the abort error)
+      // must still end the line.
+      unsigned long maxLineMs =
+          (unsigned long)(trk.prof.total * 1000.0f * TRACK_MAX_TIME_STRETCH) +
+          MOTION_TIMEOUT_MS;
+      if (millis() - trk.startMs > maxLineMs) {
+        abortMotion("line stalled (axes not keeping up with the trajectory)");
+        break;
+      }
+      float t = trk.tTraj;
       bool lineEnd = t >= trk.prof.total;
       if (lineEnd)
         t = trk.prof.total;
@@ -2418,29 +3083,43 @@ void mk9Loop() {
       float pe = trk.e0 + u * trk.de;
 
       long rC = 0, zC = 0;
-      float sDeg = currentServoAngleFloat;
+      float armDeg = 0.0f;
       if (!polarTargetsFor(px, py, pz, TRACK_CENTER_HOLD_RADIUS_MM,
-                           lastBedAngleDeg, accumulatedBedAngleDeg, rC, sDeg,
+                           lastBedAngleDeg, accumulatedBedAngleDeg, rC, armDeg,
                            zC)) {
         abortMotion("polar IK failed mid-line");
         break;
       }
+      // Theta target in fractional steps, computed from the ABSOLUTE arm
+      // angle every tick (no accumulated rounding), plus the feed-forward
+      // velocity of the same trajectory so the step timer moves smoothly
+      // between loop ticks instead of in bursts.
+      float thetaSteps = armDeg * THETA_STEPS_PER_DEG;
+      float thetaVel = 0.0f;
+      if (lineEnd) {
+        thetaSteps = (float)trk.thetaEndSteps;
+      } else {
+        float tA = t + THETA_TRACK_LOOKAHEAD_S;
+        if (tA > trk.prof.total)
+          tA = trk.prof.total;
+        if (tA - t > 1e-5f)
+          thetaVel = (trackThetaStepsAt(tA) - thetaSteps) / (tA - t) * k;
+      }
       long eC = (long)lroundf(pe * STEPS_PER_MM_E);
       setpoint[0] = rC;
       setpoint[1] = zC;
-      setpoint[2] = (long)lroundf(sDeg);
+      setpoint[2] = (long)lroundf(thetaSteps);
       setpoint[3] = eC;
       currentX = px;
       currentY = py;
       currentZ = pz;
       currentE = pe;
 
-      // Same tick, same point: R PID, Z/E PID and Theta servo together.
+      // Same tick, same point: R PID, Z/E PID and the Theta target together.
+      thetaTrack(thetaSteps, thetaVel);
       long errR = trackAxis(0, rC, dt);
       long errZ = trackAxis(1, zC, dt);
-      trackAxis(3, eC, dt);
-      if (trackThetaServo(sDeg, dt))
-        trk.servoClampTicks++;
+      trackAxisE(eC, dt);
 
       if (labs(errR) > trk.peakErrR)
         trk.peakErrR = labs(errR);
@@ -2476,20 +3155,24 @@ void mk9Loop() {
     // TRK_SETTLE: final targets fixed; per-axis tolerance stop as before.
     bool rReached = servoAxisToTarget(0, setpoint[0], dt);
     bool zReached = servoAxisToTarget(1, setpoint[1], dt);
-    bool eReached = servoAxisToTarget(3, setpoint[3], dt);
-    trackThetaServo(trk.servoEndDeg, dt);
-    bool thetaReached =
-        fabsf(currentServoAngleFloat - trk.servoEndDeg) <= THETA_SETTLE_TOL_DEG;
+    bool eReached = servoAxisE(setpoint[3], dt);
+    thetaTrack((float)trk.thetaEndSteps, 0.0f); // hold the exact end target
+    // Open loop: "reached" = the generator has issued every step.
+    bool thetaReached = thetaAtTarget(trk.thetaEndSteps);
 
     if (rReached && zReached && eReached && thetaReached) {
       stopAllMotorsSilent();
       captureAndLogMotion("DWELL");
-      Serial.printf("[LINE] %d done: L=%.2fmm v=%.2fmm/s T=%.2fs | "
-                    "pkErrR=%ld pkErrZ=%ld counts | servoClamp=%lu "
-                    "ticks=%lu maxTick=%luus\n",
+      Serial.printf("[LINE] %d done: L=%.2fmm v=%.2fmm/s T=%.2fs (took "
+                    "%.2fs) | pkErrR=%ld pkErrZ=%ld counts | Theta end=%ld "
+                    "steps (%.3f deg) pkLag=%ld steps rateLim=%lu | "
+                    "syncSlow=%lu minK=%.2f | ticks=%lu maxTick=%luus\n",
                     myconut, trk.length, trk.vPlanned, trk.prof.total,
-                    trk.peakErrR, trk.peakErrZ,
-                    (unsigned long)trk.servoClampTicks,
+                    (millis() - trk.startMs) / 1000.0f, trk.peakErrR,
+                    trk.peakErrZ, trk.thetaEndSteps, trk.armEndDeg,
+                    trk.peakLagTheta,
+                    thetaRateLimitedCount() - trk.thetaRateLimitedAtStart,
+                    (unsigned long)trk.syncSlowTicks, trk.minTimeScale,
                     (unsigned long)trk.ticks, trk.maxTickUs);
       dwellStart = millis();
       sysState = STATE_MOTION_DWELL;
@@ -2515,8 +3198,8 @@ void mk9Loop() {
     // Per-axis control: an axis inside tolerance is stopped immediately.
     bool rReached = servoAxisToTarget(0, setpoint[0], dt);
     bool zReached = servoAxisToTarget(1, setpoint[1], dt);
-    bool eReached = servoAxisToTarget(3, setpoint[3], dt);
-    bool thetaReached = updateThetaServo((int)setpoint[2], dt);
+    bool eReached = servoAxisE(setpoint[3], dt);
+    bool thetaReached = thetaAtTarget(setpoint[2]); // held during R/Z tests
 
     // Status output rate-limited (was ~150 chars every iteration, which at
     // 115200 baud throttled this loop to roughly 70 Hz).
@@ -2524,11 +3207,11 @@ void mk9Loop() {
     if (currentTime - lastMotionStatusMs >= MOTION_STATUS_INTERVAL_MS) {
       lastMotionStatusMs = currentTime;
       Serial.printf("[MOTION] R T:%ld E:%ld | Z T:%ld E:%ld | E T:%ld E:%ld | "
-                    "Theta:%d/%ld | reached R:%d Z:%d E:%d Th:%d\n",
+                    "Theta:%ld/%ld steps | reached R:%d Z:%d E:%d Th:%d\n",
                     setpoint[0], encoderCount[0], setpoint[1],
                     encoderCount[1], setpoint[3], encoderCount[3],
-                    currentServoAngle, setpoint[2], rReached, zReached, eReached,
-                    thetaReached);
+                    thetaPosition(), setpoint[2], rReached, zReached,
+                    eReached, thetaReached);
     }
 
     if (rReached && zReached && eReached && thetaReached) {
@@ -2575,6 +3258,9 @@ void mk9Loop() {
     break;
   }
   }
+
+  // Theta point-to-point supervision (status, completion, timeout).
+  thetaService();
 
   // SD logger records are written by its background task on core 0
   // (sdLoggerWorkerTask). The extra sdLoggerProcess() call that used to run

@@ -2,7 +2,7 @@
 //
 // Everything in this header is deterministic arithmetic with no Arduino, Wire
 // or Serial dependency, so the exact same logic can be exercised off-target
-// (see tests/test_motion_math.py, which mirrors these functions line by line).
+// (see tests/test_theta_kinematics.cpp, a host-compiled check).
 //
 // Conventions (unchanged from the original firmware):
 //   * AS5600 raw angle: 12 bit, 0..4095 counts per motor-shaft revolution.
@@ -168,45 +168,73 @@ static inline bool advanceBedAngle(float x, float y, float minRadiusMm,
 // A straight Cartesian line is executed as ONE time-parameterised trajectory:
 // every control tick evaluates the arc length s(t), forms the Cartesian point
 // P(s) = P0 + (s/L)(P1-P0), and runs inverse kinematics on that point to get
-// the R (bed) and Theta (servo) targets for that same instant. Interpolation
-// is therefore done in Cartesian space and both axes share one progress
-// parameter. Ported line by line in tests/test_coordinated_motion.py.
+// the R (bed) and Theta (swing-arm stepper) targets for that same instant.
+// Interpolation is therefore done in Cartesian space and both axes share one
+// progress parameter. Checked off-target by tests/test_theta_kinematics.cpp.
 // =============================================================================
 
-// Continuous (un-rounded) version of radialMmToServoAngle(): the swing-arm
-// relation r = 2*R*sin(alpha/2), alpha = 2*asin(|r| / 2R), signed by r.
-static inline float radialMmToServoDegF(float radialMm, float maxRadiusMm,
-                                        float zeroDeg, float minDeg,
-                                        float maxDeg) {
-  if (radialMm > maxRadiusMm)
-    radialMm = maxRadiusMm;
-  else if (radialMm < -maxRadiusMm)
-    radialMm = -maxRadiusMm;
-  float absR = fabsf(radialMm);
-  float swingDeg = (absR > 0.001f)
-                       ? 2.0f * asinf(absR / (2.0f * maxRadiusMm)) * 180.0f /
-                             (float)M_PI
-                       : 0.0f;
-  if (radialMm < 0.0f)
-    swingDeg = -swingDeg;
-  float a = zeroDeg + swingDeg;
-  if (a < minDeg)
-    a = minDeg;
-  if (a > maxDeg)
-    a = maxDeg;
-  return a;
+// -----------------------------------------------------------------------------
+// Swing-arm kinematics
+//
+// The pen sits at the end of an arm of length L whose pivot is L from the bed
+// centre, so at arm angle alpha = 0 the pen is exactly over the centre.
+// Swinging the arm moves the pen on a circle THROUGH the centre (centred on
+// the pivot), not along a fixed ray:
+//
+//   signed radius   r(alpha)   = 2 L sin(alpha / 2)
+//   pen direction   phi(alpha) = phi0 + alpha / 2        (machine frame)
+//
+// The second line is the sideways displacement the old firmware ignored: as
+// the arm swings out to alpha the pen's polar direction turns by alpha/2
+// (30 deg at alpha = 60 deg, r = L). To put bed point (rho, theta) under the
+// pen the bed therefore has to turn to
+//
+//   bed = theta - k * alpha / 2,     alpha = 2 asin(rho / 2L)
+//
+// k (+1 or -1) is the handedness of the arm swing relative to positive bed
+// rotation; it is a property of the assembled machine. k = 0 reproduces the
+// old uncorrected model exactly (bed = theta).
+//
+// Forward kinematics (inverse of the above, valid for either swing sign):
+//   x = r(alpha) cos(bed + k alpha/2),  y = r(alpha) sin(bed + k alpha/2)
+// -----------------------------------------------------------------------------
+static inline float swingArmAngleDegForRadius(float radiusMm,
+                                              float armLengthMm) {
+  float q = radiusMm / (2.0f * armLengthMm);
+  if (q > 1.0f)
+    q = 1.0f;
+  else if (q < -1.0f)
+    q = -1.0f;
+  return 2.0f * asinf(q) * 180.0f / (float)M_PI;
 }
 
-// Servo angle (0..180 deg) -> pulse width, the same linear map Servo::write()
-// applies with attach(pin, minUs, maxUs), but without rounding to whole
-// degrees first (1 deg ~ 10.6 us; 1 us ~ 0.095 deg).
-static inline int servoDegToPulseUs(float deg, int minUs, int maxUs) {
-  if (deg < 0.0f)
-    deg = 0.0f;
-  if (deg > 180.0f)
-    deg = 180.0f;
-  return (int)lroundf((float)minUs + deg * (float)(maxUs - minUs) / 180.0f);
+static inline float swingArmRadiusForAngle(float armDeg, float armLengthMm) {
+  return 2.0f * armLengthMm * sinf(0.5f * armDeg * (float)M_PI / 180.0f);
 }
+
+// Bed-angle correction for the arm's sideways displacement (degrees).
+static inline float swingArmBedOffsetDeg(float armDeg, float compSign) {
+  return compSign * 0.5f * armDeg;
+}
+
+// Bed angle (deg) that puts the polar direction thetaDeg under the pen when
+// the arm is at armDeg.
+static inline float swingArmBedDeg(float thetaDeg, float armDeg,
+                                   float compSign) {
+  return thetaDeg - swingArmBedOffsetDeg(armDeg, compSign);
+}
+
+// Forward kinematics: commanded bed angle + arm angle -> bed-frame XY (mm).
+static inline void swingArmForward(float bedDeg, float armDeg,
+                                   float armLengthMm, float compSign, float &x,
+                                   float &y) {
+  float r = swingArmRadiusForAngle(armDeg, armLengthMm);
+  float a = (bedDeg + swingArmBedOffsetDeg(armDeg, compSign)) * (float)M_PI /
+            180.0f;
+  x = r * cosf(a);
+  y = r * sinf(a);
+}
+
 
 // Trapezoidal velocity profile along the line's arc length (mm, s).
 struct MoveProfile {
@@ -258,22 +286,23 @@ static inline float trapezoidDistance(const MoveProfile &p, float t) {
 }
 
 // Worst-case joint rates along a line, per mm of path. The bed-angle state is
-// taken BY VALUE so planning never advances the live accumulator.
+// taken BY VALUE so planning never advances the live accumulator. The bed
+// rate includes the swing-arm correction (bed = theta - k*alpha/2), i.e. it
+// is the rate of the angle actually commanded to the R axis.
 struct LineRates {
   float bedDegPerMm;
-  float servoDegPerMm;
+  float armDegPerMm;
   float minRadiusMm;
 };
 
 static inline LineRates scanLineRates(float x0, float y0, float dx, float dy,
                                       float lengthMm, float holdRadiusMm,
                                       float lastRawDeg, float accDeg,
-                                      float maxRadiusMm, float zeroDeg,
-                                      float minDeg, float maxDeg, float stepMm,
-                                      int maxSamples) {
+                                      float armLengthMm, float compSign,
+                                      float stepMm, int maxSamples) {
   LineRates out;
   out.bedDegPerMm = 0.0f;
-  out.servoDegPerMm = 0.0f;
+  out.armDegPerMm = 0.0f;
   out.minRadiusMm = sqrtf(x0 * x0 + y0 * y0);
   if (!(lengthMm > 1e-6f))
     return out;
@@ -284,9 +313,8 @@ static inline LineRates scanLineRates(float x0, float y0, float dx, float dy,
     n = maxSamples;
   float ds = lengthMm / (float)n;
   advanceBedAngle(x0, y0, holdRadiusMm, lastRawDeg, accDeg);
-  float prevAcc = accDeg;
-  float prevServo = radialMmToServoDegF(out.minRadiusMm, maxRadiusMm, zeroDeg,
-                                        minDeg, maxDeg);
+  float prevArm = swingArmAngleDegForRadius(out.minRadiusMm, armLengthMm);
+  float prevBed = swingArmBedDeg(accDeg, prevArm, compSign);
   for (int k = 1; k <= n; k++) {
     float u = (float)k / (float)n;
     float x = x0 + u * dx;
@@ -295,15 +323,16 @@ static inline LineRates scanLineRates(float x0, float y0, float dx, float dy,
     if (r < out.minRadiusMm)
       out.minRadiusMm = r;
     advanceBedAngle(x, y, holdRadiusMm, lastRawDeg, accDeg);
-    float sv = radialMmToServoDegF(r, maxRadiusMm, zeroDeg, minDeg, maxDeg);
-    float br = fabsf(accDeg - prevAcc) / ds;
-    float sr = fabsf(sv - prevServo) / ds;
+    float arm = swingArmAngleDegForRadius(r, armLengthMm);
+    float bed = swingArmBedDeg(accDeg, arm, compSign);
+    float br = fabsf(bed - prevBed) / ds;
+    float ar = fabsf(arm - prevArm) / ds;
     if (br > out.bedDegPerMm)
       out.bedDegPerMm = br;
-    if (sr > out.servoDegPerMm)
-      out.servoDegPerMm = sr;
-    prevAcc = accDeg;
-    prevServo = sv;
+    if (ar > out.armDegPerMm)
+      out.armDegPerMm = ar;
+    prevBed = bed;
+    prevArm = arm;
   }
   return out;
 }
@@ -311,13 +340,13 @@ static inline LineRates scanLineRates(float x0, float y0, float dx, float dy,
 // Path speed (mm/s) such that no joint exceeds its limit anywhere on the line.
 static inline float limitLineSpeed(float feed, float minFeed,
                                    const LineRates &r, float bedMaxDegPerS,
-                                   float servoMaxDegPerS, float zFraction,
+                                   float armMaxDegPerS, float zFraction,
                                    float zMaxMmPerS) {
   float v = feed;
   if (r.bedDegPerMm > 1e-6f && bedMaxDegPerS / r.bedDegPerMm < v)
     v = bedMaxDegPerS / r.bedDegPerMm;
-  if (r.servoDegPerMm > 1e-6f && servoMaxDegPerS / r.servoDegPerMm < v)
-    v = servoMaxDegPerS / r.servoDegPerMm;
+  if (r.armDegPerMm > 1e-6f && armMaxDegPerS / r.armDegPerMm < v)
+    v = armMaxDegPerS / r.armDegPerMm;
   if (zFraction > 1e-6f && zMaxMmPerS / zFraction < v)
     v = zMaxMmPerS / zFraction;
   if (v < minFeed)
