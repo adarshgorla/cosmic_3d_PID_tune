@@ -109,7 +109,12 @@ static inline int8_t thetaGenTick(ThetaGen &g, const ThetaGenConfig &c,
   int8_t step = 0;
 
   if (g.mode == THETA_GEN_TRACK) {
-    uint32_t dtUs = nowUs - g.trackBaseUs;
+    // Signed difference: the control loop may stamp trackBaseUs a moment
+    // AFTER this tick read its clock, which as an unsigned subtraction wraps
+    // to ~4e9 and would extrapolate the target a full horizon ahead (a
+    // spurious burst of steps). Treat a "negative" age as zero.
+    int32_t ageUs = (int32_t)(nowUs - g.trackBaseUs);
+    uint32_t dtUs = ageUs < 0 ? 0u : (uint32_t)ageUs;
     if (dtUs > c.trackHorizonUs)
       dtUs = c.trackHorizonUs;
     float want = g.trackBase + g.trackVel * (float)dtUs * 1e-6f;

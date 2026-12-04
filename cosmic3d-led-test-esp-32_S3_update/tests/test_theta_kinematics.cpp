@@ -4,22 +4,24 @@
 //
 //   g++ -std=c++17 -O1 -Wall -o /tmp/tk tests/test_theta_kinematics.cpp && /tmp/tk
 //
-// Constants below mirror the Theta block of mk9-as5600pid-implementation.ino;
-// keep them in sync if the firmware values change.
+// Theta constants are READ from the firmware source (tests/firmware_constants.h)
+// so this test always checks the configuration the machine actually runs.
 #include "../MotionMath.h"
 #include "../ThetaStepper.h"
+#include "firmware_constants.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
 
-static const float STEPS_PER_OUTPUT_REV = 4075.7728f; // THETA_MOTOR_STEPS_PER_OUTPUT_REV
-static const float GEAR = 2.0f;                      // THETA_EXTERNAL_GEAR_RATIO
-static const float CAL = 1.0f;                       // THETA_CALIBRATION_FACTOR
+static const float STEPS_PER_OUTPUT_REV = fwConst("THETA_MOTOR_STEPS_PER_OUTPUT_REV");
+static const float GEAR = fwConst("THETA_EXTERNAL_GEAR_RATIO");
+static const float CAL = fwConst("THETA_CALIBRATION_FACTOR");
 static const float STEPS_PER_DEG = STEPS_PER_OUTPUT_REV * GEAR * CAL / 360.0f;
-static const float L = 200.0f;                       // SWING_ARM_LENGTH_MM
-static const float K = 1.0f;                         // SWING_ARM_BED_COMP_SIGN
-static const float ARM_MIN = -60.0f, ARM_MAX = 60.0f;
+static const float L = fwConst("SWING_ARM_LENGTH_MM");
+static const float K = fwConst("SWING_ARM_BED_COMP_SIGN");
+static const float ARM_MIN = fwConst("THETA_ARM_MIN_DEG");
+static const float ARM_MAX = fwConst("THETA_ARM_MAX_DEG");
 static const float R_COUNTS_PER_BED_DEG = 4096.0f / 360.0f; // 19/19 pulley
 
 static int failures = 0;
@@ -69,12 +71,13 @@ static void testGearAndConversion() {
   float perRev = STEPS_PER_OUTPUT_REV * GEAR * CAL;
   printf("    steps/arm rev = %.4f, steps/deg = %.5f, deg/step = %.5f\n", perRev,
          STEPS_PER_DEG, 1.0f / STEPS_PER_DEG);
-  CHECK(fabsf(perRev - 8151.5456f) < 0.01f, "steps/arm rev %.4f", perRev);
+  CHECK(fabsf(perRev - 4075.7728f * GEAR * CAL) < 0.01f, "steps/arm rev %.4f", perRev);
   CHECK(fabsf(STEPS_PER_OUTPUT_REV - 64.0f * (32.0f / 9) * (22.0f / 11) *
                                         (26.0f / 9) * (31.0f / 10)) < 0.01f,
         "gearbox constant does not match 64 x 63.684");
-  CHECK(armDegToSteps(90.0f) == 2038, "90 deg -> %ld", armDegToSteps(90.0f));
-  CHECK(armDegToSteps(-90.0f) == -2038, "-90 deg -> %ld", armDegToSteps(-90.0f));
+  long want90 = lroundf(perRev / 4.0f);
+  CHECK(armDegToSteps(90.0f) == want90, "90 deg -> %ld (want %ld)", armDegToSteps(90.0f), want90);
+  CHECK(armDegToSteps(-90.0f) == -want90, "-90 deg -> %ld", armDegToSteps(-90.0f));
   // Round trip of any step count is within half a step.
   for (long s = -1400; s <= 1400; s += 7)
     CHECK(armDegToSteps(stepsToArmDeg(s)) == s, "round trip %ld", s);
@@ -259,7 +262,10 @@ static SimResult simulateMove(ThetaGen &g, const ThetaGenConfig &c, int32_t targ
 
 static void testStepGenMove() {
   printf("[7] step generator: trapezoidal MOVE, both directions\n");
-  ThetaGenConfig c = cfg(true);
+  // Range tests use step counts beyond the arm's soft limits, so they run
+  // with limits off; the limit behaviour itself is checked separately below.
+  ThetaGenConfig c = cfg(false);
+  ThetaGenConfig cl = cfg(true);
   ThetaGen g;
   thetaGenInit(g);
   SimResult f = simulateMove(g, c, 1000, 1000000, 20000000);
@@ -287,8 +293,8 @@ static void testStepGenMove() {
   printf("    reverse 1000->-500 ok\n");
 
   // Soft limits: a target beyond the limit stops exactly at the limit.
-  SimResult l = simulateMove(g, c, 5000, b.endUs + 1000, 20000000);
-  CHECK(l.reached && g.pos == c.maxPos, "limit stop at %d (limit %d)", g.pos, c.maxPos);
+  SimResult l = simulateMove(g, cl, 5000, b.endUs + 1000, 20000000);
+  CHECK(l.reached && g.pos == cl.maxPos, "limit stop at %d (limit %d)", g.pos, cl.maxPos);
   printf("    target 5000 clamped to soft limit %d\n", g.pos);
 
   // Retarget behind while at speed: no overshoot past the new target.
@@ -318,7 +324,7 @@ static void testStepGenMove() {
 
 static void testStepGenTrack() {
   printf("[8] step generator: TRACK follows a moving target\n");
-  ThetaGenConfig c = cfg(true);
+  ThetaGenConfig c = cfg(false); // 1200-step ramp exceeds the +/-679 limits
   ThetaGen g;
   thetaGenInit(g);
   g.mode = THETA_GEN_TRACK;
